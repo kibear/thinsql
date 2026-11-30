@@ -1,3 +1,4 @@
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use thinsql_app::shell::Shell;
@@ -5,16 +6,16 @@ use thinsql_app::{perf, platform_x11, single_instance, theme};
 
 fn window_options() -> WindowOptions {
     WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some("ThinSQL".into()),
-            ..Default::default()
-        }),
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: Default::default(),
             size: size(px(1280.), px(800.)),
         })),
         window_min_size: Some(size(px(960.), px(640.))),
-        ..Default::default()
+        // Linux/X11 默认 Server SSD，不请求 Client 时系统仍画浅色标题栏，
+        // TitleBar 只能画在下面，看起来顶栏还是白的。
+        window_decorations: Some(WindowDecorations::Client),
+        app_id: Some("thinsql".into()),
+        ..TitleBar::window_options()
     }
 }
 
@@ -50,11 +51,12 @@ fn main() {
 
     // 图标是 SVG 资源，必须注册 AssetSource，否则 IconName 全部画不出来
     // （弹窗右上角的关闭按钮就是因此“看不见”）。
+    let settings = config.settings.clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
-            theme::init(cx);
+            theme::apply(&settings, cx);
 
             gpui_kit::open_window(window_options(), cx, |window, cx| {
                 #[cfg(target_os = "linux")]

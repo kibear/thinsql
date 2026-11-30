@@ -7,6 +7,7 @@ use gpui_kit::component::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use crate::i18n::{t, tr};
@@ -186,6 +187,7 @@ impl Render for Shell {
             .size_full()
             .bg(background)
             .text_color(foreground)
+            .child(TitleBar::new().child("ThinSQL"))
             .child(self.render_toolbar(cx))
             .child(
                 div().flex_1().min_h_0().child(

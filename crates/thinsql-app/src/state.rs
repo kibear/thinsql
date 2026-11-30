@@ -541,9 +541,6 @@ impl AppState {
             next_query_no: 1,
         };
 
-        // 启动即给一个空查询标签，用户打开就能写 SQL
-        state.new_query_tab();
-
         // 无桌面会话时的自动化入口：启动即连接所有已配置连接
         if std::env::var("THINSQL_AUTOCONNECT").as_deref() == Ok("1") {
             let ids: Vec<String> = state.conns.iter().map(|c| c.cfg.id.clone()).collect();
