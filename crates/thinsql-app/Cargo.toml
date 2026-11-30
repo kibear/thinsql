@@ -21,6 +21,7 @@ icons = [
 [package.metadata.packager.deb]
 depends = [
   "libxkbcommon0",
+  "libxkbcommon-x11-0",
   "libxcb1",
   "libx11-6",
   "libfontconfig1",
@@ -32,6 +33,8 @@ gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
 thinsql-core.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
 
 [dev-dependencies]

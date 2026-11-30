@@ -2,7 +2,9 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use thinsql_app::shell::Shell;
-use thinsql_app::{perf, platform_x11, single_instance, theme};
+use thinsql_app::{perf, single_instance, theme};
+#[cfg(target_os = "linux")]
+use thinsql_app::platform_x11;
 
 fn window_options() -> WindowOptions {
     WindowOptions {
