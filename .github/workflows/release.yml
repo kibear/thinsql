@@ -5,6 +5,9 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
@@ -13,58 +16,59 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            formats: "deb,rpm,appimage"
+            formats: "deb,appimage"
+            artifacts: |
+              target/x86_64-unknown-linux-gnu/release/*.deb
+              target/x86_64-unknown-linux-gnu/release/*.AppImage
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            formats: "nsis" # NSIS 会生成标准的 Windows setup.exe 安装包
+            formats: "nsis"
+            artifacts: target/x86_64-pc-windows-msvc/release/*.exe
           - os: macos-latest
             target: aarch64-apple-darwin
             formats: "dmg"
+            artifacts: target/aarch64-apple-darwin/release/*.dmg
           - os: macos-latest
             target: x86_64-apple-darwin
             formats: "dmg"
+            artifacts: target/x86_64-apple-darwin/release/*.dmg
 
     runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
 
-      # 1. 安装 Linux 桌面图形库与打包依赖（rpm 需 rpm 工具，AppImage 需 libfuse2）
       - name: Install Linux dependencies
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev rpm libfuse2
+          sudo apt-get install -y \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev libfuse2
+          ./scripts/dev-setup-linux.sh
 
-      # 2. 配置 Rust 工具链
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      # 3. 缓存编译产物（含双 crate 依赖）
       - uses: Swatinem/rust-cache@v2
 
-      # 4. 安装预编译好的 cargo-packager CLI（几秒钟即可完成）
       - name: Install cargo-packager
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-packager
 
-      # 5. 运行业务逻辑 crate 的单元测试
       - name: Test business logic crate
-        run: cargo test -p core
+        run: cargo test -p thinsql-core
 
-      # 6. 编译并打包界面 crate（-p 指定界面 crate 名称）
+      - name: Build release binary
+        run: cargo build --release -p thinsql-app --target ${{ matrix.target }}
+
       - name: Build and package installer
-        run: cargo packager --release -p my-gui-app --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+        run: cargo packager --release -p thinsql-app --target ${{ matrix.target }} --formats ${{ matrix.formats }}
 
-      # 7. 将 target/<target>/release/bundle/ 下的所有安装包上传到 GitHub Release
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            target/${{ matrix.target }}/release/bundle/**/*.deb
-            target/${{ matrix.target }}/release/bundle/**/*.rpm
-            target/${{ matrix.target }}/release/bundle/**/*.AppImage
-            target/${{ matrix.target }}/release/bundle/**/*.exe
-            target/${{ matrix.target }}/release/bundle/**/*.dmg
+          files: ${{ matrix.artifacts }}
+          fail_on_unmatched_files: true

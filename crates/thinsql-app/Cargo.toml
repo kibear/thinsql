@@ -3,6 +3,29 @@ name = "thinsql-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Lightweight desktop SQL client for MySQL and PostgreSQL"
+authors = ["kibear"]
+
+[package.metadata.packager]
+product-name = "ThinSQL"
+identifier = "com.kibear.thinsql"
+icons = [
+  "icons/32x32.png",
+  "icons/128x128.png",
+  "icons/256x256.png",
+  "icons/512x512.png",
+  "icons/1024x1024.png",
+  "icons/icon.ico",
+]
+
+[package.metadata.packager.deb]
+depends = [
+  "libxkbcommon0",
+  "libxcb1",
+  "libx11-6",
+  "libfontconfig1",
+  "libfreetype6",
+]
 
 [dependencies]
 gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
