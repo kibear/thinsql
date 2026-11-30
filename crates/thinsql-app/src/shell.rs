@@ -1,4 +1,4 @@
-//! 应用主视图：顶部工具条 + 左侧连接树 + 多标签工作区 + 底部状态栏。
+//! 应用主视图：标题栏（工具条 + 窗口控件）+ 左侧连接树 + 多标签工作区 + 底部状态栏。
 //!
 //! 单独抽出来是为了让测试能构造真实的窗口，而不必复制一份布局代码。
 
@@ -42,11 +42,9 @@ impl Shell {
         })
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (border, muted_foreground) = {
-            let theme = cx.theme();
-            (theme.border, theme.muted_foreground)
-        };
+    /// 单行 TitleBar：工具按钮在左，连接名/设置在右；窗口控件由 TitleBar 自绘。
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted_foreground = cx.theme().muted_foreground;
         let (conn_name, can_refresh, current) = {
             let state = self.state.read(cx);
             let name = state
@@ -60,55 +58,54 @@ impl Shell {
         let dialog_state = self.state.clone();
         let settings_state = self.state.clone();
 
-        div()
-            .h_flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .h_10()
-            .border_b_1()
-            .border_color(border)
-            .child(Button::new("new-connection").label(t("新建连接")).on_click(
-                move |_, window, app| {
-                    open_connection_dialog(dialog_state.clone(), None, window, app);
-                },
-            ))
-            .child(
-                Button::new("new-query")
-                    .label(t("新建查询"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.workspace.update(cx, |workspace, cx| {
-                            workspace.open_query_tab(window, cx);
-                        });
-                    })),
-            )
-            .child(
-                Button::new("refresh-connection")
-                    .ghost()
-                    .label(t("刷新"))
-                    .disabled(!can_refresh)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let Some(id) = current.clone() else {
-                            return;
-                        };
-                        this.state.update(cx, |state, cx| {
-                            state.refresh_connection(&id);
-                            cx.notify();
-                        });
-                    })),
-            )
-            .child(div().flex_1())
-            .child(Button::new("open-settings").ghost().label(t("设置")).on_click(
-                move |_, window, app| {
-                    open_settings_dialog(settings_state.clone(), window, app);
-                },
-            ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted_foreground)
-                    .child(conn_name),
-            )
+        TitleBar::new().child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .child(Button::new("new-connection").label(t("新建连接")).on_click(
+                    move |_, window, app| {
+                        open_connection_dialog(dialog_state.clone(), None, window, app);
+                    },
+                ))
+                .child(
+                    Button::new("new-query")
+                        .label(t("新建查询"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.workspace.update(cx, |workspace, cx| {
+                                workspace.open_query_tab(window, cx);
+                            });
+                        })),
+                )
+                .child(
+                    Button::new("refresh-connection")
+                        .ghost()
+                        .label(t("刷新"))
+                        .disabled(!can_refresh)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let Some(id) = current.clone() else {
+                                return;
+                            };
+                            this.state.update(cx, |state, cx| {
+                                state.refresh_connection(&id);
+                                cx.notify();
+                            });
+                        })),
+                )
+                .child(div().flex_1())
+                .child(Button::new("open-settings").ghost().label(t("设置")).on_click(
+                    move |_, window, app| {
+                        open_settings_dialog(settings_state.clone(), window, app);
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_foreground)
+                        .child(conn_name),
+                ),
+        )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -187,8 +184,7 @@ impl Render for Shell {
             .size_full()
             .bg(background)
             .text_color(foreground)
-            .child(TitleBar::new().child("ThinSQL"))
-            .child(self.render_toolbar(cx))
+            .child(self.render_title_bar(cx))
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("main-layout")
