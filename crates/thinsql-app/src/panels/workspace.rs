@@ -7,7 +7,9 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::base::StyledExt;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
@@ -17,11 +19,11 @@ use gpui_kit::base::Disableable;
 use gpui_kit::*;
 use thinsql_core::model::TableRef;
 
-use crate::i18n::t;
+use crate::i18n::{t, tr};
 use crate::panels::editor::{create_editor, full_sql, sql_to_run};
 use crate::panels::results::ResultsView;
 use crate::panels::structure::StructureView;
-use crate::state::{AppState, TabId};
+use crate::state::{AppState, ConnStatus, SQL_OPEN_MAX_BYTES, TabId};
 
 struct TabView {
     /// 表数据标签不显示 SQL 编辑器，编辑器实体一并省去；
@@ -209,6 +211,171 @@ impl WorkspacePanel {
         });
         self.ensure_view(id, "", window, cx);
         self.focus_tab(id, window, cx);
+    }
+
+    /// 导入 SQL：≤20MB 打开到编辑器；更大则确认后后台流式执行。
+    pub fn import_sql(
+        &mut self,
+        conn_id: String,
+        schema: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (read_only, connected) = self.state.read(cx).entry(&conn_id).map_or(
+            (false, false),
+            |entry| {
+                (
+                    entry.cfg.read_only,
+                    matches!(entry.status, ConnStatus::Connected) && entry.session.is_some(),
+                )
+            },
+        );
+        if read_only {
+            self.state.update(cx, |state, cx| {
+                state.status = t("当前连接是只读模式，无法导入 SQL").into();
+                cx.notify();
+            });
+            return;
+        }
+        if !connected {
+            self.state.update(cx, |state, cx| {
+                state.status = t("请先连接后再导入 SQL").into();
+                cx.notify();
+            });
+            return;
+        }
+
+        let path_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("导入 SQL").into()),
+        });
+        let state = self.state.clone();
+        let workspace = cx.entity().clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let path = match path_rx.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                Ok(Ok(None)) => None,
+                Ok(Err(err)) => {
+                    let _ = state.update(cx, |state, cx| {
+                        state.status =
+                            tr("选择文件失败：{error}", &[("error", &err.to_string())]);
+                        cx.notify();
+                    });
+                    None
+                }
+                Err(_) => None,
+            };
+            let Some(path) = path else {
+                return;
+            };
+
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    let _ = state.update(cx, |state, cx| {
+                        state.status =
+                            tr("无法读取文件：{error}", &[("error", &err.to_string())]);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let size = meta.len();
+            if size <= SQL_OPEN_MAX_BYTES {
+                let sql = match std::fs::read_to_string(&path) {
+                    Ok(sql) => sql,
+                    Err(err) => {
+                        let _ = state.update(cx, |state, cx| {
+                            state.status = tr(
+                                "读取 SQL 失败：{error}",
+                                &[("error", &err.to_string())],
+                            );
+                            cx.notify();
+                        });
+                        return;
+                    }
+                };
+                let _ = handle.update(cx, |_, window, cx| {
+                    let id = state.update(cx, |state, cx| {
+                        let outcome =
+                            state.open_sql_script_tab(&conn_id, schema.clone(), &path, sql.clone());
+                        cx.notify();
+                        outcome
+                    });
+                    match id {
+                        Ok(id) => {
+                            workspace.update(cx, |ws, cx| {
+                                ws.ensure_view(id, &sql, window, cx);
+                                ws.focus_tab(id, window, cx);
+                            });
+                        }
+                        Err(err) => {
+                            state.update(cx, |state, cx| {
+                                state.status = err;
+                                cx.notify();
+                            });
+                        }
+                    }
+                });
+                return;
+            }
+
+            let size_label = format!("{:.1} MB", size as f64 / (1024.0 * 1024.0));
+            let path_for_dialog = path.clone();
+            let _ = handle.update(cx, |_, window, cx| {
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let state = state.clone();
+                    let workspace = workspace.clone();
+                    let conn_id = conn_id.clone();
+                    let schema = schema.clone();
+                    let path = path_for_dialog.clone();
+                    alert
+                        .title(t("文件过大，改为后台导入？"))
+                        .description(tr(
+                            "文件约 {size}，超过编辑器打开上限（20 MB）。确认后将在后台流式执行，不会打开文件内容。",
+                            &[("size", &size_label)],
+                        ))
+                        .confirm()
+                        .button_props(
+                            DialogButtonProps::default()
+                                .ok_text(t("后台导入"))
+                                .cancel_text(t("取消")),
+                        )
+                        .on_ok(move |_, window, app| {
+                            let conn_id = conn_id.clone();
+                            let schema = schema.clone();
+                            let path = path.clone();
+                            let state = state.clone();
+                            let workspace = workspace.clone();
+                            let id = state.update(app, |state, cx| {
+                                let outcome =
+                                    state.begin_sql_file_import(&conn_id, schema, path);
+                                cx.notify();
+                                outcome
+                            });
+                            match id {
+                                Ok(id) => {
+                                    workspace.update(app, |ws, cx| {
+                                        ws.ensure_view(id, "", window, cx);
+                                        ws.focus_tab(id, window, cx);
+                                    });
+                                }
+                                Err(err) => {
+                                    state.update(app, |state, cx| {
+                                        state.status = err;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
     }
 
     fn activate(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {

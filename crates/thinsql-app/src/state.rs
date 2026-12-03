@@ -8,6 +8,7 @@
 //! 非活动标签的结果。编辑器实体不在这一层，由工作区面板按标签 id 持有。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +31,10 @@ use crate::i18n::{t, tr};
 
 /// 「执行所有」单次语句数上限：避免误把整段脚本无限跑下去。
 const MAX_STATEMENTS_PER_RUN: usize = 200;
+
+/// 超过该大小的 SQL 文件不打开到编辑器，改为后台流式导入。
+/// 对齐 DataGrip / MySQL Workbench 的约 20MB 编辑器上限。
+pub const SQL_OPEN_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 /// 视图状态变化事件。面板订阅它来重建自己的展示数据，
 /// 比依赖 `observe` 更明确：非 Render 实体上 `notify` 的语义不够可靠。
@@ -173,6 +178,18 @@ fn with_export_extension(mut path: std::path::PathBuf, ext: &str) -> std::path::
             path.set_extension(ext);
             path
         }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.1} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -601,6 +618,16 @@ impl AppState {
         schema: Option<String>,
         initial_sql: String,
     ) -> TabId {
+        self.new_query_tab_on_titled(conn_id, schema, initial_sql, None)
+    }
+
+    fn new_query_tab_on_titled(
+        &mut self,
+        conn_id: Option<String>,
+        schema: Option<String>,
+        initial_sql: String,
+        title: Option<String>,
+    ) -> TabId {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let no = self.next_query_no;
@@ -611,7 +638,8 @@ impl AppState {
                 .and_then(|id| self.entry(id))
                 .and_then(|entry| entry.cfg.database.clone())
         });
-        let mut tab = QueryTab::new(id, tr("查询 {no}", &[("no", &no.to_string())]), conn_id.clone(), schema.clone());
+        let title = title.unwrap_or_else(|| tr("查询 {no}", &[("no", &no.to_string())]));
+        let mut tab = QueryTab::new(id, title, conn_id.clone(), schema.clone());
         tab.initial_sql = initial_sql;
         self.tabs.push(tab);
         self.active_tab = Some(id);
@@ -623,6 +651,104 @@ impl AppState {
             let _ = session.send(Command::SetSchema { schema });
         }
         id
+    }
+
+    /// 小文件：把 SQL 正文打开到新查询标签（不自动执行）。
+    pub fn open_sql_script_tab(
+        &mut self,
+        conn_id: &str,
+        schema: Option<String>,
+        path: &Path,
+        sql: String,
+    ) -> Result<TabId, String> {
+        let Some(entry) = self.entry(conn_id) else {
+            return Err(t("连接不存在").into());
+        };
+        if entry.cfg.read_only {
+            return Err(t("当前连接是只读模式，无法导入 SQL").into());
+        }
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("script.sql");
+        let id = self.new_query_tab_on_titled(
+            Some(conn_id.to_string()),
+            schema,
+            sql,
+            Some(stem.to_string()),
+        );
+        self.current = Some(conn_id.to_string());
+        self.set_tab_status(id, tr("已打开：{path}", &[("path", &path.display().to_string())]));
+        Ok(id)
+    }
+
+    /// 大文件：开进度标签并在会话线程流式执行导入。
+    pub fn begin_sql_file_import(
+        &mut self,
+        conn_id: &str,
+        schema: Option<String>,
+        path: PathBuf,
+    ) -> Result<TabId, String> {
+        let Some(entry) = self.entry(conn_id) else {
+            return Err(t("连接不存在").into());
+        };
+        if entry.cfg.read_only {
+            return Err(t("当前连接是只读模式，无法导入 SQL").into());
+        }
+        if !matches!(entry.status, ConnStatus::Connected) || entry.session.is_none() {
+            return Err(t("请先连接后再导入 SQL").into());
+        }
+
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("script.sql");
+        let title = tr("导入 {name}", &[("name", stem)]);
+        let path_display = path.display().to_string();
+        let id = self.new_query_tab_on_titled(
+            Some(conn_id.to_string()),
+            schema.clone(),
+            String::new(),
+            Some(title),
+        );
+        self.current = Some(conn_id.to_string());
+
+        if let Some(schema) = schema
+            && let Some(entry) = self.entry(conn_id)
+            && let Some(session) = entry.session.as_ref()
+        {
+            let _ = session.send(Command::SetSchema { schema });
+        }
+
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let Some(entry) = self.entry_mut(conn_id) else {
+            return Err(t("连接不存在").into());
+        };
+        let Some(session) = entry.session.as_ref() else {
+            return Err(t("连接未建立").into());
+        };
+        if let Err(err) = session.send(Command::ImportSqlFile {
+            request_id,
+            path,
+        }) {
+            self.set_tab_status(id, err.message);
+            return Ok(id);
+        }
+        entry.in_flight.insert(
+            request_id,
+            InFlight {
+                tab: id,
+                append: false,
+                statement: None,
+            },
+        );
+        if let Some(tab) = self.tab_mut(id) {
+            tab.query_in_flight = true;
+            tab.summary_mode = true;
+            tab.status = tr("正在导入：{path}", &[("path", &path_display)]);
+        }
+        Ok(id)
     }
 
     /// 切换标签绑定的库/schema，并在已连接时下发会话级切换。
@@ -2418,6 +2544,44 @@ impl AppState {
                     self.load_structure(tab_id);
                 }
             }
+            Event::ImportProgress {
+                request_id,
+                statements_done,
+                bytes_read,
+            } => {
+                let Some(info) = self.conns[ix].in_flight.get(&request_id).copied() else {
+                    return;
+                };
+                if let Some(tab) = self.tab_mut(info.tab) {
+                    tab.status = tr(
+                        "导入中… 已执行 {n} 条 · 已读 {bytes}",
+                        &[
+                            ("n", &statements_done.to_string()),
+                            ("bytes", &format_bytes(bytes_read)),
+                        ],
+                    );
+                }
+            }
+            Event::ImportFinished {
+                request_id,
+                statements_done,
+                bytes_read,
+            } => {
+                let Some(info) = self.conns[ix].in_flight.remove(&request_id) else {
+                    return;
+                };
+                if let Some(tab) = self.tab_mut(info.tab) {
+                    tab.query_in_flight = false;
+                    tab.status = tr(
+                        "导入完成：{n} 条语句 · {bytes}",
+                        &[
+                            ("n", &statements_done.to_string()),
+                            ("bytes", &format_bytes(bytes_read)),
+                        ],
+                    );
+                }
+                self.status = t("SQL 导入完成").into();
+            }
             Event::Cancelled { request_id } => {
                 if let Some(id) = request_id {
                     if let Some(info) = self.conns[ix].in_flight.remove(&id) {
@@ -2444,6 +2608,7 @@ impl AppState {
                     if let Some(info) = self.conns[ix].in_flight.remove(&id) {
                         self.record_history(info.tab, true, 0, 0);
                         if let Some(tab) = self.tab_mut(info.tab) {
+                            tab.query_in_flight = false;
                             if let Some(stmt_ix) = info.statement {
                                 if let Some(log) = tab.statements.get_mut(stmt_ix) {
                                     log.status = StatementStatus::Failed(error.message.clone());
@@ -2540,9 +2705,9 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, ConnEntry, ConnStatus, EditTarget, InFlight, QueryTab, StatementLog,
-        StatementStatus, TabId, pending_cell_value, store_objects, store_tables_as_objects,
-        table_tab_title,
+        AppState, ConnEntry, ConnStatus, EditTarget, InFlight, QueryTab, SQL_OPEN_MAX_BYTES,
+        StatementLog, StatementStatus, TabId, pending_cell_value, store_objects,
+        store_tables_as_objects, table_tab_title,
     };
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::sync::Arc;
@@ -3524,5 +3689,45 @@ mod tests {
 
         assert!(state.tab(tab).unwrap().structure_changes.index_ops.is_empty());
         assert_eq!(state.tab(tab).unwrap().structure_rev, rev);
+    }
+
+    #[test]
+    fn sql_open_max_bytes_is_20_mib() {
+        assert_eq!(SQL_OPEN_MAX_BYTES, 20 * 1024 * 1024);
+    }
+
+    #[test]
+    fn open_sql_script_tab_rejects_read_only() {
+        let mut state = test_state(vec![conn("c1")]);
+        state.conns[0].cfg.read_only = true;
+        let path = std::path::Path::new("/tmp/demo.sql");
+        let err = state
+            .open_sql_script_tab("c1", None, path, "SELECT 1".into())
+            .expect_err("只读应拒绝");
+        assert!(err.contains("只读") || err.to_lowercase().contains("read-only"));
+    }
+
+    #[test]
+    fn open_sql_script_tab_sets_title_and_sql() {
+        let mut state = test_state(vec![conn("c1")]);
+        state.conns[0].cfg.read_only = false;
+        let path = std::path::Path::new("/tmp/demo.sql");
+        let id = state
+            .open_sql_script_tab("c1", Some("db1".into()), path, "SELECT 1".into())
+            .expect("打开成功");
+        let tab = state.tab(id).expect("标签存在");
+        assert_eq!(tab.title, "demo.sql");
+        assert_eq!(tab.initial_sql, "SELECT 1");
+        assert_eq!(tab.conn_id.as_deref(), Some("c1"));
+        assert_eq!(tab.schema.as_deref(), Some("db1"));
+    }
+
+    #[test]
+    fn begin_sql_file_import_requires_connected_session() {
+        let mut state = test_state(vec![conn("c1")]);
+        let err = state
+            .begin_sql_file_import("c1", None, std::path::PathBuf::from("/tmp/big.sql"))
+            .expect_err("未连接应拒绝");
+        assert!(!err.is_empty());
     }
 }

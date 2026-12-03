@@ -74,10 +74,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p thinsql-app --target ${{ matrix.target }}
 
-      - name: Build and package installer
-        run: cargo packager --release -p thinsql-app --target ${{ matrix.target }} --formats ${{ matrix.formats }}
-
-      # deb+rpm 直接由 nfpm 从 binary 打出（与 packager 打 deb 同级，不互相转换）
+      # deb+rpm 先打：不依赖 AppImage；packager 失败时至少仍有系统包可发
       - name: Package deb and rpm
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -90,6 +87,21 @@ jobs:
           nfpm package --config packaging/nfpm.yaml --packager deb --target "$out"
           nfpm package --config packaging/nfpm.yaml --packager rpm --target "$out"
           ls -la "$out"/*.deb "$out"/*.rpm
+
+      # cargo-packager 会把新下载的 AppRun 设成 0764；新版 appimagetool 要求 ≥0755。
+      # 预先放入缓存则跳过下载，保留我们设的 0755。
+      - name: Prefetch AppRun 0755 for AppImage
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          dir="${HOME}/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 0755 "$dir/AppRun-x86_64"
+          stat -c '%a %n' "$dir/AppRun-x86_64"
+
+      - name: Build and package installer
+        run: cargo packager --release -p thinsql-app --target ${{ matrix.target }} --formats ${{ matrix.formats }}
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2

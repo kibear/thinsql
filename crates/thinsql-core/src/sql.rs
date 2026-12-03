@@ -4,13 +4,124 @@
 //! 字符串字面量、带引号的标识符、行注释、块注释，以及 PostgreSQL 的美元引号里。
 //! 切错的后果是把一条合法语句劈成两半，然后在服务端报一个看起来莫名其妙的语法错误。
 
+use std::io::{self, BufRead, Read};
+
+/// 从 `Read`/`BufRead` 流式切出 SQL 语句；只缓冲当前未完成的片段，不积累全文。
+pub struct StatementReader<R> {
+    reader: R,
+    /// 尚未切完的文本（按字符）。
+    pending: String,
+    /// 未凑成完整 UTF-8 字符的尾部字节。
+    byte_tail: Vec<u8>,
+    bytes_read: u64,
+    eof: bool,
+    done: bool,
+}
+
+impl<R: Read> StatementReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            pending: String::new(),
+            byte_tail: Vec::new(),
+            bytes_read: 0,
+            eof: false,
+            done: false,
+        }
+    }
+
+    /// 已从底层读取的字节数（含尚未切成语句的缓冲）。
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    /// 取出下一条非空语句；流结束且无剩余时返回 `Ok(None)`。
+    pub fn next_statement(&mut self) -> io::Result<Option<String>> {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            if let Some(stmt) = take_complete_statement(&mut self.pending, self.eof) {
+                return Ok(Some(stmt));
+            }
+            if self.eof {
+                self.done = true;
+                return Ok(None);
+            }
+            if !self.fill()? {
+                // EOF：再试一次，把无分号的尾部语句吐出来
+                if let Some(stmt) = take_complete_statement(&mut self.pending, true) {
+                    return Ok(Some(stmt));
+                }
+                self.done = true;
+                return Ok(None);
+            }
+        }
+    }
+
+    fn fill(&mut self) -> io::Result<bool> {
+        let mut chunk = [0u8; 64 * 1024];
+        let n = self.reader.read(&mut chunk)?;
+        if n == 0 {
+            self.eof = true;
+            return Ok(false);
+        }
+        self.bytes_read += n as u64;
+        self.byte_tail.extend_from_slice(&chunk[..n]);
+        match String::from_utf8(std::mem::take(&mut self.byte_tail)) {
+            Ok(text) => {
+                self.pending.push_str(&text);
+            }
+            Err(err) => {
+                let valid_upto = err.utf8_error().valid_up_to();
+                let bytes = err.into_bytes();
+                if valid_upto > 0 {
+                    let ok = std::str::from_utf8(&bytes[..valid_upto]).unwrap();
+                    self.pending.push_str(ok);
+                }
+                self.byte_tail = bytes[valid_upto..].to_vec();
+                // 不完整序列只能出现在缓冲末尾；过长则判定为无效 UTF-8
+                if self.byte_tail.len() > 4 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "SQL 文件包含无效的 UTF-8 序列",
+                    ));
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl<R: BufRead> StatementReader<R> {
+    /// 便于测试：从已缓冲的读取器构造。
+    pub fn from_buf(reader: R) -> Self {
+        Self::new(reader)
+    }
+}
+
 /// 把脚本切成独立语句，去掉空语句与纯注释片段。
 pub fn split_statements(sql: &str) -> Vec<String> {
-    let bytes: Vec<char> = sql.chars().collect();
+    let mut reader = StatementReader::new(sql.as_bytes());
     let mut out = Vec::new();
+    while let Some(stmt) = reader
+        .next_statement()
+        .expect("内存字节流不应产生 IO 错误")
+    {
+        out.push(stmt);
+    }
+    out
+}
+
+/// 从 `pending` 前端取出一条已完整的语句。
+///
+/// - `at_eof == false`：只在遇到语句级 `;` 时取出；缓冲末尾落在引号/注释中则返回 `None` 等待更多数据。
+/// - `at_eof == true`：无 `;` 也吐出尾部非空语句（与历史 `split_statements` 行为一致）。
+fn take_complete_statement(pending: &mut String, at_eof: bool) -> Option<String> {
+    let bytes: Vec<char> = pending.chars().collect();
+    let n = bytes.len();
     let mut current = String::new();
     let mut i = 0usize;
-    let n = bytes.len();
 
     while i < n {
         let c = bytes[i];
@@ -22,6 +133,9 @@ pub fn split_statements(sql: &str) -> Vec<String> {
                 i += 1;
             }
             continue;
+        }
+        if c == '-' && i + 1 >= n && !at_eof {
+            return None;
         }
 
         // 块注释：/* ... */，PostgreSQL 支持嵌套
@@ -45,17 +159,40 @@ pub fn split_statements(sql: &str) -> Vec<String> {
                     }
                     continue;
                 }
+                if i + 1 >= n && !at_eof {
+                    // 可能卡在 `/` 或 `*` 上等待下一字节
+                    return None;
+                }
                 current.push(bytes[i]);
                 i += 1;
             }
+            if !at_eof {
+                // 未闭合的块注释
+                let still_open = depth > 0;
+                if still_open {
+                    return None;
+                }
+            }
             continue;
+        }
+        if c == '/' && i + 1 >= n && !at_eof {
+            return None;
         }
 
         // 单引号字符串：'' 表示一个引号
         if c == '\'' {
             current.push(c);
             i += 1;
-            while i < n {
+            loop {
+                if i >= n {
+                    return if at_eof {
+                        // 未闭合字符串：按现有行为继续扫描（把剩余当普通字符已不可能），
+                        // 直接视为需要更多数据时已 EOF，结束本轮由尾部逻辑处理
+                        break;
+                    } else {
+                        None
+                    };
+                }
                 if bytes[i] == '\'' {
                     current.push('\'');
                     i += 1;
@@ -77,7 +214,10 @@ pub fn split_statements(sql: &str) -> Vec<String> {
             let quote = c;
             current.push(c);
             i += 1;
-            while i < n {
+            loop {
+                if i >= n {
+                    return if at_eof { break } else { None };
+                }
                 current.push(bytes[i]);
                 if bytes[i] == quote {
                     i += 1;
@@ -95,46 +235,87 @@ pub fn split_statements(sql: &str) -> Vec<String> {
 
         // 美元引号：$$ ... $$ 或 $tag$ ... $tag$
         if c == '$' {
+            if i + 1 >= n && !at_eof {
+                return None;
+            }
             if let Some(tag) = dollar_tag(&bytes[i..]) {
                 let tag_chars: Vec<char> = tag.chars().collect();
+                // 标签可能跨过缓冲末尾：dollar_tag 在不完整时返回 None
                 current.extend(tag_chars.iter());
                 i += tag_chars.len();
-                // 找到匹配的结束标记
+                let mut closed = false;
                 while i < n {
                     if bytes[i] == '$' {
                         let rest: String = bytes[i..].iter().take(tag_chars.len()).collect();
+                        if rest.len() < tag_chars.len() && !at_eof {
+                            return None;
+                        }
                         if rest == tag {
                             current.push_str(&tag);
                             i += tag_chars.len();
+                            closed = true;
                             break;
                         }
                     }
                     current.push(bytes[i]);
                     i += 1;
                 }
+                if !closed && !at_eof {
+                    return None;
+                }
                 continue;
+            }
+            // `$` 后不是合法标签：可能标签还不完整
+            if !at_eof && looks_like_incomplete_dollar_tag(&bytes[i..]) {
+                return None;
             }
         }
 
         if c == ';' {
+            let end = i + 1; // 吃掉分号
             let trimmed = current.trim().to_string();
+            // 从 pending 去掉已消费的字符
+            let consumed: String = bytes[..end].iter().collect();
+            pending.drain(..consumed.len());
             if !trimmed.is_empty() && !is_only_comments(&trimmed) {
-                out.push(trimmed);
+                return Some(trimmed);
             }
-            current.clear();
-            i += 1;
-            continue;
+            // 空语句：继续从新的 pending 找下一条
+            return take_complete_statement(pending, at_eof);
         }
 
         current.push(c);
         i += 1;
     }
 
-    let trimmed = current.trim().to_string();
-    if !trimmed.is_empty() && !is_only_comments(&trimmed) {
-        out.push(trimmed);
+    if at_eof {
+        let trimmed = current.trim().to_string();
+        pending.clear();
+        if !trimmed.is_empty() && !is_only_comments(&trimmed) {
+            return Some(trimmed);
+        }
     }
-    out
+    None
+}
+
+/// `$` 开头但缓冲可能还没收齐标签结束的 `$`。
+fn looks_like_incomplete_dollar_tag(rest: &[char]) -> bool {
+    if rest.first() != Some(&'$') {
+        return false;
+    }
+    let mut i = 1;
+    while i < rest.len() {
+        let c = rest[i];
+        if c == '$' {
+            return false; // 完整标签（或 `$$`），交给 dollar_tag
+        }
+        let ok = c.is_ascii_alphabetic() || c == '_' || (i > 1 && c.is_ascii_digit());
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true // 一直合法但没遇到结束 `$`
 }
 
 /// `$tag$` 形式：`$` + 可选标识符 + `$`。返回完整标记（含两个 `$`）。
@@ -164,7 +345,6 @@ fn is_only_comments(text: &str) -> bool {
         t.is_empty() || t.starts_with("--")
     })
 }
-
 
 /// 把关系名位置上的保留字自动加上标识符引号。
 ///
@@ -323,10 +503,7 @@ pub fn quote_reserved_relations(sql: &str, quote: char) -> String {
 }
 
 fn is_relation_introducer(word: &str) -> bool {
-    matches!(
-        word,
-        "from" | "join" | "into" | "update" | "table"
-    )
+    matches!(word, "from" | "join" | "into" | "update" | "table")
 }
 
 fn is_sql_reserved(word: &str) -> bool {
@@ -483,6 +660,50 @@ mod tests {
     fn empty_statements_between_semicolons_are_dropped() {
         let stmts = split_statements("SELECT 1;;; SELECT 2;");
         assert_eq!(stmts, vec!["SELECT 1", "SELECT 2"]);
+    }
+
+    #[test]
+    fn streaming_matches_split_statements_across_tiny_chunks() {
+        let sql = "SELECT 1; SELECT 'a;b'; SELECT 3 /* x; */ ; SELECT 4";
+        let expected = split_statements(sql);
+        // 每次只喂 1 字节，逼出跨块边界
+        let cursor = std::io::Cursor::new(sql.as_bytes());
+        let limited = ChunkedRead { inner: cursor, chunk: 1 };
+        let mut reader = StatementReader::new(limited);
+        let mut got = Vec::new();
+        while let Some(stmt) = reader.next_statement().unwrap() {
+            got.push(stmt);
+        }
+        assert_eq!(got, expected);
+        assert_eq!(reader.bytes_read(), sql.len() as u64);
+    }
+
+    #[test]
+    fn streaming_dollar_quote_across_chunks() {
+        let sql = "DO $body$ BEGIN PERFORM 1; END $body$; SELECT 3";
+        let expected = split_statements(sql);
+        let limited = ChunkedRead {
+            inner: std::io::Cursor::new(sql.as_bytes()),
+            chunk: 3,
+        };
+        let mut reader = StatementReader::new(limited);
+        let mut got = Vec::new();
+        while let Some(stmt) = reader.next_statement().unwrap() {
+            got.push(stmt);
+        }
+        assert_eq!(got, expected);
+    }
+
+    struct ChunkedRead<R> {
+        inner: R,
+        chunk: usize,
+    }
+
+    impl<R: Read> Read for ChunkedRead<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.chunk.min(buf.len());
+            self.inner.read(&mut buf[..n])
+        }
     }
 
     #[test]

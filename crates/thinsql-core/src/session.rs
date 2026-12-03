@@ -4,8 +4,12 @@
 //! 数据库 I/O 永远不会阻塞渲染线程；取消通过共享的原子标志**绕过队列**，
 //! 因为工作线程此刻正阻塞在查询里，排队等它处理取消命令是没有意义的。
 
+use std::fs::File;
+use std::io::BufReader;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
@@ -15,6 +19,10 @@ use crate::model::{
     Page, QueryResult, RowChange, SchemaMeta, StructureChange, TableMeta, TableRef,
 };
 use crate::provider::{self, CancelToken, DatabaseProvider};
+use crate::sql::StatementReader;
+
+/// 导入进度事件节流间隔，避免刷爆 UI 通道。
+const IMPORT_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 查询请求的唯一标识，用于把响应与发起它的请求对上。
 pub type RequestId = u64;
@@ -62,6 +70,11 @@ pub enum Command {
         table: TableRef,
         change: StructureChange,
     },
+    /// 流式读取本地 SQL 文件并逐条执行；不把全文载入内存。
+    ImportSqlFile {
+        request_id: RequestId,
+        path: PathBuf,
+    },
     Shutdown,
 }
 
@@ -107,6 +120,16 @@ pub enum Event {
     },
     StructureApplied {
         request_id: RequestId,
+    },
+    ImportProgress {
+        request_id: RequestId,
+        statements_done: u64,
+        bytes_read: u64,
+    },
+    ImportFinished {
+        request_id: RequestId,
+        statements_done: u64,
+        bytes_read: u64,
     },
     Cancelled {
         request_id: Option<RequestId>,
@@ -346,6 +369,100 @@ fn run(
                     error: err,
                 }),
             },
+            Command::ImportSqlFile { request_id, path } => {
+                run_import_sql_file(&mut provider, &cancel, &send, request_id, path);
+            }
+        }
+    }
+}
+
+fn run_import_sql_file(
+    provider: &mut Box<dyn DatabaseProvider>,
+    cancel: &CancelToken,
+    send: &impl Fn(Event),
+    request_id: RequestId,
+    path: PathBuf,
+) {
+    provider::reset_cancel(cancel);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) => {
+            send(Event::Failed {
+                request_id: Some(request_id),
+                error: Error::with_source(
+                    ErrorKind::Config,
+                    format!("无法打开 SQL 文件：{}", path.display()),
+                    err,
+                ),
+            });
+            return;
+        }
+    };
+
+    let mut reader = StatementReader::new(BufReader::new(file));
+    let quote = provider.capabilities().identifier_quote;
+    let mut statements_done = 0u64;
+    let mut last_progress = Instant::now()
+        .checked_sub(IMPORT_PROGRESS_INTERVAL)
+        .unwrap_or_else(Instant::now);
+
+    loop {
+        if provider::is_cancelled(cancel) {
+            send(Event::Cancelled {
+                request_id: Some(request_id),
+            });
+            return;
+        }
+
+        let next = match reader.next_statement() {
+            Ok(next) => next,
+            Err(err) => {
+                send(Event::Failed {
+                    request_id: Some(request_id),
+                    error: Error::with_source(
+                        ErrorKind::Config,
+                        format!("读取 SQL 文件失败：{}", path.display()),
+                        err,
+                    ),
+                });
+                return;
+            }
+        };
+        let Some(sql) = next else {
+            send(Event::ImportFinished {
+                request_id,
+                statements_done,
+                bytes_read: reader.bytes_read(),
+            });
+            return;
+        };
+
+        let sql = crate::sql::quote_reserved_relations(&sql, quote);
+        match provider.query(&sql, Page::first(), cancel) {
+            Ok(_) => {
+                statements_done += 1;
+                if last_progress.elapsed() >= IMPORT_PROGRESS_INTERVAL {
+                    send(Event::ImportProgress {
+                        request_id,
+                        statements_done,
+                        bytes_read: reader.bytes_read(),
+                    });
+                    last_progress = Instant::now();
+                }
+            }
+            Err(err) if err.kind == ErrorKind::Cancelled => {
+                send(Event::Cancelled {
+                    request_id: Some(request_id),
+                });
+                return;
+            }
+            Err(err) => {
+                send(Event::Failed {
+                    request_id: Some(request_id),
+                    error: err,
+                });
+                return;
+            }
         }
     }
 }
@@ -362,6 +479,24 @@ mod tests {
     /// 不连数据库的假驱动，用来验证会话层的线程与事件流转。
     struct FakeProvider {
         fail_next_query: bool,
+        /// 第 N 次 query（从 0 计）失败；None 表示不按次数失败。
+        fail_at_query: Option<usize>,
+        queries: usize,
+        executed: Vec<String>,
+        /// query 内检查取消并返回 Cancelled。
+        honour_cancel: bool,
+    }
+
+    impl FakeProvider {
+        fn ok() -> Self {
+            Self {
+                fail_next_query: false,
+                fail_at_query: None,
+                queries: 0,
+                executed: Vec::new(),
+                honour_cancel: false,
+            }
+        }
     }
 
     impl DatabaseProvider for FakeProvider {
@@ -390,14 +525,22 @@ mod tests {
         }
         fn query(
             &mut self,
-            _sql: &str,
+            sql: &str,
             page: Page,
-            _cancel: &CancelToken,
+            cancel: &CancelToken,
         ) -> Result<QueryResult, Error> {
+            if self.honour_cancel && provider::is_cancelled(cancel) {
+                return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
+            }
             if self.fail_next_query {
                 self.fail_next_query = false;
                 return Err(Error::new(ErrorKind::ServerError, "boom"));
             }
+            if self.fail_at_query == Some(self.queries) {
+                return Err(Error::new(ErrorKind::ServerError, "boom-at"));
+            }
+            self.queries += 1;
+            self.executed.push(sql.to_string());
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: vec![vec![Value::Int(page.offset as i64)]],
@@ -458,15 +601,18 @@ mod tests {
         panic!("等待事件超时");
     }
 
+    fn wait_import_done(session: &Session) -> Event {
+        loop {
+            match wait_event(session) {
+                Event::ImportProgress { .. } => continue,
+                other => return other,
+            }
+        }
+    }
+
     #[test]
     fn connect_and_query_round_trip_through_worker_thread() {
-        let session = Session::spawn(
-            Box::new(FakeProvider {
-                fail_next_query: false,
-            }),
-            "fake-db",
-        )
-        .expect("spawn");
+        let session = Session::spawn(Box::new(FakeProvider::ok()), "fake-db").expect("spawn");
         session
             .send(Command::Connect {
                 cfg: Box::new(ConnectionConfig::new(
@@ -501,6 +647,10 @@ mod tests {
         let session = Session::spawn(
             Box::new(FakeProvider {
                 fail_next_query: true,
+                fail_at_query: None,
+                queries: 0,
+                executed: Vec::new(),
+                honour_cancel: false,
             }),
             "fake-db-err",
         )
@@ -523,13 +673,70 @@ mod tests {
 
     #[test]
     fn session_drop_shuts_worker_down_without_hanging() {
+        let session = Session::spawn(Box::new(FakeProvider::ok()), "fake-db-drop").expect("spawn");
+        drop(session);
+    }
+
+    #[test]
+    fn import_sql_file_runs_statements_in_order() {
+        let dir = std::env::temp_dir().join(format!("thinsql-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ok.sql");
+        std::fs::write(&path, "SELECT 1; SELECT 2; SELECT 3;").unwrap();
+
+        let session = Session::spawn(Box::new(FakeProvider::ok()), "fake-import").expect("spawn");
+        session
+            .send(Command::ImportSqlFile {
+                request_id: 42,
+                path: path.clone(),
+            })
+            .unwrap();
+        match wait_import_done(&session) {
+            Event::ImportFinished {
+                request_id,
+                statements_done,
+                bytes_read,
+            } => {
+                assert_eq!(request_id, 42);
+                assert_eq!(statements_done, 3);
+                assert!(bytes_read > 0);
+            }
+            other => panic!("期望 ImportFinished，实际 {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_sql_file_stops_on_first_error() {
+        let dir = std::env::temp_dir().join(format!("thinsql-import-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fail.sql");
+        std::fs::write(&path, "SELECT 1; SELECT boom; SELECT 3;").unwrap();
+
         let session = Session::spawn(
             Box::new(FakeProvider {
                 fail_next_query: false,
+                fail_at_query: Some(1),
+                queries: 0,
+                executed: Vec::new(),
+                honour_cancel: false,
             }),
-            "fake-db-drop",
+            "fake-import-err",
         )
         .expect("spawn");
-        drop(session);
+        session
+            .send(Command::ImportSqlFile {
+                request_id: 43,
+                path: path.clone(),
+            })
+            .unwrap();
+        match wait_import_done(&session) {
+            Event::Failed { request_id, error } => {
+                assert_eq!(request_id, Some(43));
+                assert_eq!(error.kind, ErrorKind::ServerError);
+            }
+            other => panic!("期望 Failed，实际 {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

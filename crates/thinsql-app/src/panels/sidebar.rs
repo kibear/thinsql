@@ -438,6 +438,16 @@ fn build_context_menu(
                     workspace.update(app, |ws, cx| ws.open_query_tab_on(id, None, window, cx));
                 }
             }));
+            menu = menu.item(PopupMenuItem::new(t("导入 SQL…")).on_click({
+                let workspace = workspace.clone();
+                let id = conn_id.clone();
+                move |_, window, app| {
+                    let id = id.clone();
+                    workspace.update(app, |ws, cx| {
+                        ws.import_sql(id, None, window, cx);
+                    });
+                }
+            }));
             menu = menu.item(PopupMenuItem::new(t("刷新")).on_click({
                 let state = state.clone();
                 let id = conn_id.clone();
@@ -488,6 +498,18 @@ fn build_context_menu(
                     let schema = schema.clone();
                     workspace.update(app, |ws, cx| {
                         ws.open_query_tab_on(conn, Some(schema), window, cx)
+                    });
+                }
+            }));
+            menu = menu.item(PopupMenuItem::new(t("导入 SQL…")).on_click({
+                let workspace = workspace.clone();
+                let conn = conn.clone();
+                let schema = schema.clone();
+                move |_, window, app| {
+                    let conn = conn.clone();
+                    let schema = schema.clone();
+                    workspace.update(app, |ws, cx| {
+                        ws.import_sql(conn, Some(schema), window, cx);
                     });
                 }
             }));
