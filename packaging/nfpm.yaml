@@ -1,0 +1,48 @@
+# Linux deb + rpm（cargo-packager 不支持 rpm，deb/rpm 统一由 nfpm 直接打）
+# AppImage / Windows / macOS 仍走 Cargo.toml 里的 [package.metadata.packager]
+name: thinsql
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: "1"
+section: database
+priority: optional
+maintainer: kibear
+description: Lightweight desktop SQL client for MySQL and PostgreSQL
+vendor: kibear
+license: Apache-2.0
+homepage: https://github.com/kibear/thinsql
+
+contents:
+  - src: target/x86_64-unknown-linux-gnu/release/thinsql-app
+    dst: /usr/bin/thinsql-app
+    file_info:
+      mode: 0755
+  - src: packaging/thinsql.desktop
+    dst: /usr/share/applications/thinsql.desktop
+  - src: crates/thinsql-app/icons/32x32.png
+    dst: /usr/share/icons/hicolor/32x32/apps/thinsql-app.png
+  - src: crates/thinsql-app/icons/128x128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/thinsql-app.png
+  - src: crates/thinsql-app/icons/256x256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/thinsql-app.png
+  - src: crates/thinsql-app/icons/512x512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/thinsql-app.png
+
+overrides:
+  deb:
+    depends:
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libxcb1
+      - libx11-6
+      - libfontconfig1
+      - libfreetype6
+  rpm:
+    depends:
+      - libX11
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - fontconfig
+      - freetype

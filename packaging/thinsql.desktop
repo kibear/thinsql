@@ -4,6 +4,7 @@ Name=ThinSQL
 GenericName=Database Client
 Comment=Lightweight database client for MySQL and PostgreSQL
 Exec=thinsql-app
+Icon=thinsql-app
 Terminal=false
 Categories=Development;Database;
 StartupNotify=true

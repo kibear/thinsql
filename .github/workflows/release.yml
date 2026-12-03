@@ -16,9 +16,10 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            formats: "deb,appimage"
+            formats: "appimage"
             artifacts: |
               target/x86_64-unknown-linux-gnu/release/*.deb
+              target/x86_64-unknown-linux-gnu/release/*.rpm
               target/x86_64-unknown-linux-gnu/release/*.AppImage
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -59,6 +60,14 @@ jobs:
         with:
           tool: cargo-packager
 
+      - name: Install nfpm
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          curl -fsSL -o /tmp/nfpm.tgz \
+            https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz
+          sudo tar -xzf /tmp/nfpm.tgz -C /usr/local/bin nfpm
+          nfpm --version
+
       - name: Test business logic crate
         run: cargo test -p thinsql-core
 
@@ -67,6 +76,20 @@ jobs:
 
       - name: Build and package installer
         run: cargo packager --release -p thinsql-app --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+
+      # deb+rpm 直接由 nfpm 从 binary 打出（与 packager 打 deb 同级，不互相转换）
+      - name: Package deb and rpm
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          VERSION: ${{ github.ref_name }}
+          ARCH: amd64
+        run: |
+          VERSION="${VERSION#v}"
+          export VERSION ARCH
+          out="target/${{ matrix.target }}/release"
+          nfpm package --config packaging/nfpm.yaml --packager deb --target "$out"
+          nfpm package --config packaging/nfpm.yaml --packager rpm --target "$out"
+          ls -la "$out"/*.deb "$out"/*.rpm
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2

@@ -14,19 +14,13 @@ icons = [
   "icons/128x128.png",
   "icons/256x256.png",
   "icons/512x512.png",
-  "icons/1024x1024.png",
+  "icons/512x512@2x.png",
   "icons/icon.ico",
 ]
 
-[package.metadata.packager.deb]
-depends = [
-  "libxkbcommon0",
-  "libxkbcommon-x11-0",
-  "libxcb1",
-  "libx11-6",
-  "libfontconfig1",
-  "libfreetype6",
-]
+# AppImage / Windows / macOS 由 cargo-packager 使用上面字段。
+# Linux deb+rpm 由 packaging/nfpm.yaml 直接打（packager 无 rpm）。
+
 
 [dependencies]
 gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
