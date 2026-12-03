@@ -45,15 +45,15 @@ impl Shell {
     /// 单行 TitleBar：工具按钮在左，连接名/设置在右；窗口控件由 TitleBar 自绘。
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted_foreground = cx.theme().muted_foreground;
-        let (conn_name, can_refresh, current) = {
+        let (conn_name, can_refresh, active_conn) = {
             let state = self.state.read(cx);
-            let name = state
-                .current
+            let active = state.active_connection_id();
+            let name = active
                 .as_deref()
                 .and_then(|id| state.entry(id))
                 .map(|entry| entry.cfg.name.clone())
                 .unwrap_or_else(|| t("未连接").into());
-            (name, state.current.is_some(), state.current.clone())
+            (name, active.is_some(), active)
         };
         let dialog_state = self.state.clone();
         let settings_state = self.state.clone();
@@ -84,7 +84,7 @@ impl Shell {
                         .label(t("刷新"))
                         .disabled(!can_refresh)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let Some(id) = current.clone() else {
+                            let Some(id) = active_conn.clone() else {
                                 return;
                             };
                             this.state.update(cx, |state, cx| {

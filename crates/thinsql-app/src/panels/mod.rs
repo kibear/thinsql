@@ -1,6 +1,7 @@
 pub mod connection_dialog;
 pub mod editor;
 pub mod results;
+pub mod save_query_dialog;
 pub mod settings_dialog;
 pub mod structure;
 pub mod sidebar;

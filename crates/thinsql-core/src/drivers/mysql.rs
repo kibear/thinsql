@@ -640,7 +640,7 @@ impl DatabaseProvider for MySqlProvider {
 
         let mut affected = 0u64;
         for change in changes {
-            if change.key().is_empty() {
+            if !matches!(change, RowChange::Insert { .. }) && change.key().is_empty() {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "该表没有主键，无法安全地定位要修改的行",

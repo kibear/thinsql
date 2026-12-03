@@ -108,9 +108,27 @@ pub struct ConnectionConfig {
     pub database: Option<String>,
     #[serde(default)]
     pub ssl: SslMode,
+    /// 经 SSH 跳板转发到数据库。
+    #[serde(default)]
+    pub ssh_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub ssh_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_user: Option<String>,
+    /// 私钥路径；留空则走密码 / agent。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_key_path: Option<String>,
+    /// SSH 密码的钥匙串引用（与数据库密码分开）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_secret_ref: Option<String>,
     /// 连接颜色标记，用于区分生产/测试等多环境
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// 连接分组/文件夹名；空表示未分组
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// 默认只读，避免误改数据（编辑功能需要显式关闭）
     #[serde(default)]
     pub read_only: bool,
@@ -121,7 +139,7 @@ impl ConnectionConfig {
         let id = id.into();
         Self {
             secret_ref: Some(secret_ref_for(&id)),
-            id,
+            id: id.clone(),
             name: name.into(),
             kind,
             host: "127.0.0.1".to_string(),
@@ -129,7 +147,14 @@ impl ConnectionConfig {
             user: String::new(),
             database: None,
             ssl: SslMode::default(),
+            ssh_enabled: false,
+            ssh_host: None,
+            ssh_port: 22,
+            ssh_user: None,
+            ssh_key_path: None,
+            ssh_secret_ref: Some(ssh_secret_ref_for(&id)),
             color: None,
+            group: None,
             read_only: true,
         }
     }
@@ -140,9 +165,14 @@ pub fn secret_ref_for(connection_id: &str) -> String {
     format!("thinsql/{connection_id}")
 }
 
+pub fn ssh_secret_ref_for(connection_id: &str) -> String {
+    format!("thinsql/{connection_id}/ssh")
+}
+
 /// 表/视图的定位信息。schema 为 None 表示使用连接默认库。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TableRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     pub name: String,
 }
@@ -414,8 +444,7 @@ impl QueryResult {
     }
 }
 
-/// 一条行级改动：`Update` 修改某行某列，`Delete` 删除整行。
-/// `key` 是定位该行的主键列值；两种形态都必须能唯一定位一行。
+/// 一条行级改动：`Update` / `Delete` 靠主键定位；`Insert` 是待插入的整行草稿。
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowChange {
     Update {
@@ -426,13 +455,19 @@ pub enum RowChange {
     Delete {
         key: Vec<(String, Value)>,
     },
+    Insert {
+        /// 草稿行稳定 id，仅客户端内标识，不进 SQL。
+        draft_id: u64,
+        values: Vec<(String, Value)>,
+    },
 }
 
 impl RowChange {
-    /// 定位主键值。预览、执行、去重逻辑都只关心 key，不区分改动类型。
+    /// 定位主键值。`Insert` 无主键，返回空切片。
     pub fn key(&self) -> &[(String, Value)] {
         match self {
             Self::Update { key, .. } | Self::Delete { key } => key,
+            Self::Insert { .. } => &[],
         }
     }
 }

@@ -7123,7 +7123,9 @@ dependencies = [
 name = "thinsql-app"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "gpui-kit",
+ "lsp-types",
  "tempfile",
  "thinsql-core",
  "tracing",

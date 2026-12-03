@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use gpui_kit::base::StyledExt;
+use gpui_kit::component::IconName;
+use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
@@ -20,9 +22,11 @@ use thinsql_core::model::{QueryResult, ResultColumn};
 use thinsql_core::value::value_from_input;
 
 use crate::i18n::{t, tr};
+use thinsql_core::model::RowChange;
+
 use crate::state::{
     AppState, CopyFormat, EditTarget, ExportFormat, RowPendingKind, StatementStatus, TabId,
-    pending_cell_value, row_pending_kind,
+    pending_cell_value, pending_inserts, row_pending_kind,
 };
 
 pub struct ResultDelegate {
@@ -91,10 +95,17 @@ impl ResultDelegate {
     fn pending_kind_for_row(&self, row_ix: usize, cx: &App) -> Option<RowPendingKind> {
         let state = self.state.read(cx);
         let tab = state.tab(self.tab)?;
-        if tab.pending_changes.is_empty() || tab.current_pk.is_empty() {
+        if tab.pending_changes.is_empty() {
             return None;
         }
         let result = self.result()?;
+        let base = result.rows.len();
+        if row_ix >= base {
+            return Some(RowPendingKind::Inserted);
+        }
+        if tab.current_pk.is_empty() {
+            return None;
+        }
         let row = result.rows.get(row_ix)?;
         let key = locate_key(&tab.current_pk, &result.columns, row).ok()?;
         row_pending_kind(&tab.pending_changes, &key)
@@ -145,8 +156,15 @@ impl TableDelegate for ResultDelegate {
         self.result().map(|r| r.columns.len() + 1).unwrap_or(0)
     }
 
-    fn rows_count(&self, _: &App) -> usize {
-        self.result().map(|r| r.rows.len()).unwrap_or(0)
+    fn rows_count(&self, cx: &App) -> usize {
+        let base = self.result().map(|r| r.rows.len()).unwrap_or(0);
+        let inserts = self
+            .state
+            .read(cx)
+            .tab(self.tab)
+            .map(|tab| pending_inserts(&tab.pending_changes).len())
+            .unwrap_or(0);
+        base + inserts
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -199,6 +217,9 @@ impl TableDelegate for ResultDelegate {
                 }
                 Some(RowPendingKind::Modified) => {
                     row = row.bg(cx.theme().warning.opacity(0.12));
+                }
+                Some(RowPendingKind::Inserted) => {
+                    row = row.bg(cx.theme().success.opacity(0.12));
                 }
                 None => {}
             }
@@ -293,22 +314,34 @@ impl ResultDelegate {
             Some(result) => result,
             None => return Value::Null,
         };
+        let state = self.state.read(cx);
+        let Some(tab) = state.tab(self.tab) else {
+            return Value::Null;
+        };
+        let Some(column) = result.columns.get(col_ix) else {
+            return Value::Null;
+        };
+        let base = result.rows.len();
+        if row_ix >= base {
+            let inserts = pending_inserts(&tab.pending_changes);
+            if let Some(RowChange::Insert { values, .. }) = inserts.get(row_ix - base) {
+                return values
+                    .iter()
+                    .find(|(name, _)| name == &column.name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Null);
+            }
+            return Value::Null;
+        }
         let original = result
             .rows
             .get(row_ix)
             .and_then(|row| row.get(col_ix))
             .cloned()
             .unwrap_or(Value::Null);
-        let state = self.state.read(cx);
-        let Some(tab) = state.tab(self.tab) else {
-            return original;
-        };
         if tab.pending_changes.is_empty() || tab.current_pk.is_empty() {
             return original;
         }
-        let Some(column) = result.columns.get(col_ix) else {
-            return original;
-        };
         let Some(row) = result.rows.get(row_ix) else {
             return original;
         };
@@ -656,11 +689,18 @@ impl Render for ResultsView {
             .result()
             .map(|r| r.has_more)
             .unwrap_or(false);
-        let is_table_tab = self
-            .state
-            .read(cx)
-            .tab(self.tab)
-            .is_some_and(|tab| tab.is_table_tab());
+        let (is_table_tab, can_close_results) = {
+            let state = self.state.read(cx);
+            match state.tab(self.tab) {
+                Some(tab) => (
+                    tab.is_table_tab(),
+                    tab.result.is_some()
+                        || !tab.statements.is_empty()
+                        || !tab.pending_changes.is_empty(),
+                ),
+                None => (false, false),
+            }
+        };
 
         div()
             .v_flex()
@@ -722,6 +762,23 @@ impl Render for ResultsView {
                                     });
                                 })),
                         )
+                        .child(
+                            Button::new(("table-insert", self.tab))
+                                .label(t("新增行"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let result = this.state.update(cx, |state, cx| {
+                                        let result = state.stage_insert_row(this.tab);
+                                        cx.notify();
+                                        result
+                                    });
+                                    if let Err(msg) = result {
+                                        this.state.update(cx, |state, cx| {
+                                            state.set_tab_status(this.tab, msg);
+                                            cx.notify();
+                                        });
+                                    }
+                                })),
+                        )
                     })
                     .child(
                         div()
@@ -746,7 +803,22 @@ impl Render for ResultsView {
                         Button::new(("export", self.tab))
                             .label(t("导出"))
                             .dropdown_menu(Self::export_menu(self.state.clone(), self.tab)),
-                    ),
+                    )
+                    .when(!is_table_tab && can_close_results, |bar| {
+                        bar.child(
+                            Button::new(("close-results", self.tab))
+                                .ghost()
+                                .icon(IconName::Close)
+                                .xsmall()
+                                .tooltip(t("关闭"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |state, cx| {
+                                        state.clear_results(this.tab);
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                    }),
             )
             .child(self.render_pending_bar(cx))
             .child(self.render_statements(cx))

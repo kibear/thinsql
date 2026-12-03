@@ -5,14 +5,17 @@
 //! 状态层的标签一一对应，关闭时订阅随之释放。
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use gpui_kit::base::StyledExt;
+use gpui_kit::component::Selectable;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::base::Disableable;
@@ -22,8 +25,11 @@ use thinsql_core::model::TableRef;
 use crate::i18n::{t, tr};
 use crate::panels::editor::{create_editor, full_sql, sql_to_run};
 use crate::panels::results::ResultsView;
+use crate::panels::save_query_dialog::open_save_query_dialog;
 use crate::panels::structure::StructureView;
-use crate::state::{AppState, ConnStatus, SQL_OPEN_MAX_BYTES, TabId};
+use crate::state::{
+    AppState, ConnStatus, EditorLayout, ObjectPane, SQL_OPEN_MAX_BYTES, TabId,
+};
 
 struct TabView {
     /// 表数据标签不显示 SQL 编辑器，编辑器实体一并省去；
@@ -75,45 +81,37 @@ impl WorkspacePanel {
 
     fn ensure_view(&mut self, id: TabId, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.views.contains_key(&id) {
+            self.ensure_object_structure(id, window, cx);
             return;
         }
         let state = self.state.clone();
         let results = cx.new(|cx| ResultsView::new(state.clone(), id, window, cx));
-        let is_structure_tab = self
+        let is_object = self
             .state
             .read(cx)
             .tab(id)
-            .is_some_and(|tab| tab.is_structure_tab());
-        let structure = is_structure_tab
+            .is_some_and(|tab| tab.is_object_tab());
+        let structure = is_object
             .then(|| cx.new(|cx| StructureView::new(state.clone(), id, window, cx)));
 
-        // 表数据/结构标签整区渲染专属面板，不建编辑器；编辑器只在查询标签创建
-        let (editor, enter) = {
-            let is_table_tab = self
-                .state
-                .read(cx)
-                .tab(id)
-                .is_some_and(|tab| tab.is_table_tab());
-            if is_table_tab || is_structure_tab {
-                (None, None)
-            } else {
-                let editor = create_editor(sql, window, cx);
-
-                // Ctrl+Enter 走输入框自身事件：动作分发依赖焦点链，这条路径更可靠
-                let enter = cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
-                    if let InputEvent::PressEnter {
-                        secondary: true, ..
-                    } = event
-                    {
-                        let sql = sql_to_run(&editor, cx);
-                        this.state.update(cx, |state, cx| {
-                            state.execute(id, sql);
-                            cx.notify();
-                        });
-                    }
-                });
-                (Some(editor), Some(enter))
-            }
+        // 对象标签整区专属面板；编辑器只在查询标签创建
+        let (editor, enter) = if is_object {
+            (None, None)
+        } else {
+            let editor = create_editor(sql, &state, id, window, cx);
+            let enter = cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter {
+                    secondary: true, ..
+                } = event
+                {
+                    let sql = sql_to_run(&editor, cx);
+                    this.state.update(cx, |state, cx| {
+                        state.execute(id, sql);
+                        cx.notify();
+                    });
+                }
+            });
+            (Some(editor), Some(enter))
         };
 
         self.views.insert(
@@ -125,6 +123,29 @@ impl WorkspacePanel {
                 _enter: enter,
             },
         );
+    }
+
+    fn ensure_object_structure(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_object = self
+            .state
+            .read(cx)
+            .tab(id)
+            .is_some_and(|tab| tab.is_object_tab());
+        if !is_object {
+            return;
+        }
+        let Some(view) = self.views.get_mut(&id) else {
+            return;
+        };
+        if view.structure.is_none() {
+            let state = self.state.clone();
+            view.structure = Some(cx.new(|cx| StructureView::new(state, id, window, cx)));
+        }
     }
 
     /// 状态层删除标签后（例如删除连接），把对应的 UI 实体一并释放。
@@ -196,6 +217,76 @@ impl WorkspacePanel {
         self.focus_tab(id, window, cx);
     }
 
+    /// 历史 / 任意 SQL：开查询标签并填入正文。
+    pub fn open_sql_tab(
+        &mut self,
+        sql: String,
+        conn_id: Option<String>,
+        schema: Option<String>,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.state.update(cx, |state, cx| {
+            let id = state.open_sql_in_query_tab(sql.clone(), conn_id, schema, title);
+            cx.notify();
+            id
+        });
+        self.ensure_view(id, &sql, window, cx);
+        self.focus_tab(id, window, cx);
+    }
+
+    pub fn open_saved_query(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.state.update(cx, |state, cx| {
+            let result = state.open_saved_query(id);
+            cx.notify();
+            result
+        });
+        match result {
+            Ok(tab_id) => {
+                let sql = self
+                    .state
+                    .read(cx)
+                    .tab(tab_id)
+                    .map(|t| t.initial_sql.clone())
+                    .unwrap_or_default();
+                self.ensure_view(tab_id, &sql, window, cx);
+                self.focus_tab(tab_id, window, cx);
+            }
+            Err(msg) => {
+                self.state.update(cx, |state, cx| {
+                    state.status = msg;
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    /// 表数据 → 查询标签：重建带编辑器的视图。
+    pub fn convert_table_to_query(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = self.state.update(cx, |state, cx| {
+            let sql = state.convert_table_tab_to_query(tab_id);
+            cx.notify();
+            sql
+        });
+        let Some(sql) = sql else {
+            return;
+        };
+        self.views.remove(&tab_id);
+        self.ensure_view(tab_id, &sql, window, cx);
+        self.focus_tab(tab_id, window, cx);
+    }
+
     /// 表节点右键"修改表结构"：复用已有结构标签或新建，并置为焦点。
     pub fn open_structure_tab(
         &mut self,
@@ -214,6 +305,79 @@ impl WorkspacePanel {
     }
 
     /// 导入 SQL：≤20MB 打开到编辑器；更大则确认后后台流式执行。
+    /// 拖入 `.sql`：小文件开新标签；超过上限直接拒绝（不后台执行）。
+    pub fn open_dropped_sql_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = paths.first() else {
+            return;
+        };
+        let is_sql = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sql"));
+        if !is_sql {
+            self.state.update(cx, |state, cx| {
+                state.status = t("仅支持拖入 .sql 文件").into();
+                cx.notify();
+            });
+            return;
+        }
+
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.state.update(cx, |state, cx| {
+                    state.status =
+                        tr("无法读取文件：{error}", &[("error", &err.to_string())]);
+                    cx.notify();
+                });
+                return;
+            }
+        };
+        if let Err(msg) = AppState::reject_oversized_sql_for_editor(meta.len()) {
+            self.state.update(cx, |state, cx| {
+                state.status = msg.clone();
+                cx.notify();
+            });
+            window.push_notification(Notification::error(msg), cx);
+            return;
+        }
+
+        let sql = match std::fs::read_to_string(path) {
+            Ok(sql) => sql,
+            Err(err) => {
+                self.state.update(cx, |state, cx| {
+                    state.status =
+                        tr("读取 SQL 失败：{error}", &[("error", &err.to_string())]);
+                    cx.notify();
+                });
+                return;
+            }
+        };
+
+        let (conn_id, schema) = {
+            let state = self.state.read(cx);
+            let tab = state.active_tab_id().and_then(|id| state.tab(id));
+            (
+                tab.and_then(|t| t.conn_id.clone())
+                    .or_else(|| state.current.clone()),
+                tab.and_then(|t| t.schema.clone()),
+            )
+        };
+
+        let id = self.state.update(cx, |state, cx| {
+            let id = state.open_sql_file_in_new_tab(path, sql.clone(), conn_id, schema);
+            cx.notify();
+            id
+        });
+        self.ensure_view(id, &sql, window, cx);
+        self.focus_tab(id, window, cx);
+    }
+
     pub fn import_sql(
         &mut self,
         conn_id: String,
@@ -553,7 +717,21 @@ impl WorkspacePanel {
             let theme = cx.theme();
             (theme.border, theme.muted_foreground, theme.warning)
         };
-        let (conn_name, schema_label, schemas, has_conn, read_only, status, show_results, is_table_tab, is_structure_tab) = {
+        let (
+            conn_name,
+            schema_label,
+            schemas,
+            has_conn,
+            read_only,
+            status,
+            show_results,
+            is_object_tab,
+            object_pane,
+            editor_layout,
+            in_transaction,
+            ddl_text,
+            driver_kind,
+        ) = {
             let state = self.state.read(cx);
             let tab = state.tab(id);
             let conn = tab
@@ -577,8 +755,12 @@ impl WorkspacePanel {
                 conn.map(|c| c.cfg.read_only).unwrap_or(false),
                 tab.map(|t| t.status.clone()).unwrap_or_default(),
                 show_results,
-                tab.is_some_and(|t| t.is_table_tab()),
-                tab.is_some_and(|t| t.is_structure_tab()),
+                tab.is_some_and(|t| t.is_object_tab()),
+                tab.map(|t| t.object_pane).unwrap_or_default(),
+                tab.map(|t| t.editor_layout).unwrap_or_default(),
+                conn.map(|c| c.in_transaction).unwrap_or(false),
+                tab.map(|t| t.structure_ddl.clone()).unwrap_or_default(),
+                conn.map(|c| c.cfg.kind).unwrap_or(thinsql_core::model::DriverKind::MySql),
             )
         };
 
@@ -657,35 +839,123 @@ impl WorkspacePanel {
                 row.child(div().text_xs().text_color(warning).child(t("只读")))
             });
 
-        // 结构标签：整区交给结构面板，状态条贴在上下文行。
-        if is_structure_tab {
-            return div()
-                .v_flex()
-                .flex_1()
-                .min_h_0()
+        // 对象工作区：数据 | 结构 | DDL
+        if is_object_tab {
+            let preview_sql = {
+                let state = self.state.read(cx);
+                state
+                    .tab(id)
+                    .and_then(|tab| {
+                        tab.last_query
+                            .as_ref()
+                            .map(|q| q.sql.clone())
+                            .or_else(|| Some(tab.initial_sql.clone()))
+                    })
+                    .unwrap_or_default()
+            };
+            let preview_one_line = preview_sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            let preview_short = if preview_one_line.chars().count() > 80 {
+                format!("{}…", preview_one_line.chars().take(80).collect::<String>())
+            } else {
+                preview_one_line
+            };
+            let pane_bar = div()
+                .h_flex()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(border)
                 .child(
-                    context_row.child(
+                    Button::new(("obj-data", id))
+                        .ghost()
+                        .selected(object_pane == ObjectPane::Data)
+                        .label(t("数据"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.set_object_pane(id, ObjectPane::Data);
+                                cx.notify();
+                            });
+                        })),
+                )
+                .child(
+                    Button::new(("obj-struct", id))
+                        .ghost()
+                        .selected(object_pane == ObjectPane::Structure)
+                        .label(t("结构"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.set_object_pane(id, ObjectPane::Structure);
+                                cx.notify();
+                            });
+                            this.ensure_object_structure(id, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(("obj-ddl", id))
+                        .ghost()
+                        .selected(object_pane == ObjectPane::Ddl)
+                        .label("DDL")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.set_object_pane(id, ObjectPane::Ddl);
+                                cx.notify();
+                            });
+                            this.ensure_object_structure(id, window, cx);
+                        })),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new(("to-query", id))
+                        .ghost()
+                        .label(t("转为查询"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.convert_table_to_query(id, window, cx);
+                        })),
+                );
+
+            let body: AnyElement = match object_pane {
+                ObjectPane::Data => div()
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
                         div()
-                            .flex_1()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(border)
                             .text_xs()
                             .text_color(muted_foreground)
                             .truncate()
-                            .child(status),
-                    ),
-                )
-                .child(
-                    div().flex_1().min_h_0().child(
+                            .child(preview_short),
+                    )
+                    .child(div().flex_1().min_h_0().child(view.results.clone()))
+                    .into_any_element(),
+                ObjectPane::Structure => div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
                         view.structure
                             .clone()
                             .map(|structure| structure.into_any_element())
                             .unwrap_or_else(|| div().into_any_element()),
-                    ),
-                );
-        }
+                    )
+                    .into_any_element(),
+                ObjectPane::Ddl => div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .font_family(".ZedMono")
+                    .text_sm()
+                    .child(if ddl_text.is_empty() {
+                        t("暂无 DDL").to_string()
+                    } else {
+                        ddl_text
+                    })
+                    .into_any_element(),
+            };
 
-        // 表数据标签：整个区域就是数据表格，执行状态并入上下文行，
-        // 没有编辑器与执行按钮；查询标签才走编辑器 + 结果分栏。
-        if is_table_tab {
             return div()
                 .v_flex()
                 .flex_1()
@@ -700,7 +970,8 @@ impl WorkspacePanel {
                             .child(status),
                     ),
                 )
-                .child(div().flex_1().min_h_0().child(view.results.clone()));
+                .child(pane_bar)
+                .child(body);
         }
 
         let action_bar = div()
@@ -728,6 +999,154 @@ impl WorkspacePanel {
                     .on_click(cx.listener(move |this, _, _, cx| this.cancel_tab(id, cx))),
             )
             .child(
+                Button::new(("save-query", id))
+                    .label(t("保存"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let (sql, force_new) = {
+                            let view = this.views.get(&id);
+                            let sql = view
+                                .and_then(|v| v.editor.as_ref())
+                                .map(|e| full_sql(e, cx))
+                                .unwrap_or_default();
+                            let linked = this
+                                .state
+                                .read(cx)
+                                .tab(id)
+                                .and_then(|t| t.saved_query_id.clone())
+                                .is_some();
+                            (sql, !linked)
+                        };
+                        open_save_query_dialog(
+                            this.state.clone(),
+                            id,
+                            sql,
+                            force_new,
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                Button::new(("save-query-as", id))
+                    .ghost()
+                    .label(t("另存为"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let sql = this
+                            .views
+                            .get(&id)
+                            .and_then(|v| v.editor.as_ref())
+                            .map(|e| full_sql(e, cx))
+                            .unwrap_or_default();
+                        open_save_query_dialog(this.state.clone(), id, sql, true, window, cx);
+                    })),
+            )
+            .child(
+                Button::new(("export-sql-file", id))
+                    .ghost()
+                    .label(t("导出到文件…"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let sql = this
+                            .views
+                            .get(&id)
+                            .and_then(|v| v.editor.as_ref())
+                            .map(|e| full_sql(e, cx))
+                            .unwrap_or_default();
+                        this.state.update(cx, |state, cx| {
+                            state.export_sql_file(id, sql, cx);
+                            cx.notify();
+                        });
+                    })),
+            )
+            .child(
+                Button::new(("format-sql", id))
+                    .ghost()
+                    .label(t("格式化"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(editor) = this.views.get(&id).and_then(|v| v.editor.clone()) else {
+                            return;
+                        };
+                        let raw = full_sql(&editor, cx);
+                        let formatted = thinsql_core::format_sql(&raw);
+                        crate::panels::editor::set_editor_sql(&editor, &formatted, window, cx);
+                    })),
+            )
+            .child(
+                Button::new(("layout-toggle", id))
+                    .ghost()
+                    .label(if editor_layout == EditorLayout::Horizontal {
+                        t("上下布局")
+                    } else {
+                        t("左右布局")
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.toggle_editor_layout(id);
+                            cx.notify();
+                        });
+                    })),
+            )
+            .child(
+                Button::new(("explain", id))
+                    .ghost()
+                    .label("EXPLAIN")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let sql = this
+                            .views
+                            .get(&id)
+                            .and_then(|v| v.editor.as_ref())
+                            .map(|e| sql_to_run(e, cx))
+                            .unwrap_or_default();
+                        let explained = AppState::explain_sql(&sql, false, driver_kind);
+                        if explained.is_empty() {
+                            return;
+                        }
+                        this.state.update(cx, |s, cx| {
+                            s.execute(id, explained);
+                            cx.notify();
+                        });
+                    })),
+            )
+            .child(
+                Button::new(("txn-begin", id))
+                    .ghost()
+                    .label(if in_transaction {
+                        t("事务中")
+                    } else {
+                        "BEGIN"
+                    })
+                    .disabled(in_transaction || read_only)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.run_transaction_sql(id, "BEGIN");
+                            cx.notify();
+                        });
+                    })),
+            )
+            .child(
+                Button::new(("txn-commit", id))
+                    .ghost()
+                    .label("COMMIT")
+                    .disabled(!in_transaction || read_only)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.run_transaction_sql(id, "COMMIT");
+                            cx.notify();
+                        });
+                    })),
+            )
+            .child(
+                Button::new(("txn-rollback", id))
+                    .ghost()
+                    .label("ROLLBACK")
+                    .disabled(!in_transaction || read_only)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.run_transaction_sql(id, "ROLLBACK");
+                            cx.notify();
+                        });
+                    })),
+            )
+            .child(
                 div()
                     .flex_1()
                     .text_xs()
@@ -742,12 +1161,17 @@ impl WorkspacePanel {
         };
 
         let body: AnyElement = if show_results {
-            // 执行过查询后才出现结果区，编辑器与结果上下分栏、分界线可拖拽；
-            // 分栏记忆按标签区分，避免切换标签串尺寸。
-            v_resizable(("editor-results", id))
-                .child(resizable_panel().size(px(420.)).child(editor))
-                .child(resizable_panel().child(view.results.clone()))
-                .into_any_element()
+            // 执行过查询后才出现结果区；可上下/左右切换。
+            match editor_layout {
+                EditorLayout::Horizontal => h_resizable(("editor-results-h", id))
+                    .child(resizable_panel().size(px(480.)).child(editor))
+                    .child(resizable_panel().child(view.results.clone()))
+                    .into_any_element(),
+                EditorLayout::Vertical => v_resizable(("editor-results", id))
+                    .child(resizable_panel().size(px(420.)).child(editor))
+                    .child(resizable_panel().child(view.results.clone()))
+                    .into_any_element(),
+            }
         } else {
             div().flex_1().min_h_0().child(editor).into_any_element()
         };
@@ -766,6 +1190,9 @@ impl Render for WorkspacePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let strip = self.render_tab_strip(cx).into_any_element();
         let active = self.state.read(cx).active_tab_id();
+        let accept_sql_drop = active
+            .and_then(|id| self.state.read(cx).tab(id))
+            .is_none_or(|tab| !tab.is_object_tab());
         let body = match active.and_then(|id| self.views.get(&id).map(|view| (id, view))) {
             Some((id, view)) => self.render_tab_body(id, view, cx).into_any_element(),
             None => self.render_empty(cx).into_any_element(),
@@ -781,6 +1208,20 @@ impl Render for WorkspacePanel {
             .bg(background)
             .text_color(foreground)
             .child(strip)
-            .child(body)
+            .child(
+                div()
+                    .id("workspace-drop-target")
+                    .flex_1()
+                    .min_h_0()
+                    .v_flex()
+                    .when(accept_sql_drop, |el| {
+                        el.can_drop(|drag, _, _| drag.is::<ExternalPaths>()).on_drop(
+                            cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                                this.open_dropped_sql_paths(paths.paths(), window, cx);
+                            }),
+                        )
+                    })
+                    .child(body),
+            )
     }
 }

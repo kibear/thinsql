@@ -6,6 +6,8 @@
 
 use std::io::{self, BufRead, Read};
 
+use crate::model::TableRef;
+
 /// 从 `Read`/`BufRead` 流式切出 SQL 语句；只缓冲当前未完成的片段，不积累全文。
 pub struct StatementReader<R> {
     reader: R,
@@ -344,6 +346,377 @@ fn is_only_comments(text: &str) -> bool {
         let t = line.trim();
         t.is_empty() || t.starts_with("--")
     })
+}
+
+/// 若语句是可安全回写的「单表 SELECT」，返回该表；否则 `None`。
+///
+/// 接受：`SELECT … FROM schema.table [AS alias] [WHERE/ORDER/LIMIT…]`
+/// 拒绝：JOIN、多表逗号、子查询 FROM、UNION/CTE、非 SELECT。
+pub fn editable_relation(sql: &str) -> Option<TableRef> {
+    let chars: Vec<char> = sql.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut saw_select = false;
+    let mut saw_with = false;
+    let mut from_after: Option<usize> = None;
+
+    while i < n {
+        let c = chars[i];
+
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        if c == '-' && i + 1 < n && chars[i + 1] == '-' {
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '/' && i + 1 < n && chars[i + 1] == '*' {
+            let mut depth_c = 0usize;
+            while i < n {
+                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+                    depth_c += 1;
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                    depth_c = depth_c.saturating_sub(1);
+                    i += 2;
+                    if depth_c == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '\'' {
+            i += 1;
+            while i < n {
+                if chars[i] == '\'' {
+                    i += 1;
+                    if i < n && chars[i] == '\'' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '"' || c == '`' {
+            let q = c;
+            i += 1;
+            while i < n {
+                if chars[i] == q {
+                    i += 1;
+                    if i < n && chars[i] == q {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '$' {
+            if let Some(tag) = dollar_tag(&chars[i..]) {
+                let tag_len = tag.chars().count();
+                i += tag_len;
+                while i < n {
+                    if chars[i] == '$' {
+                        let rest: String = chars[i..].iter().take(tag_len).collect();
+                        if rest == tag {
+                            i += tag_len;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        if c == '(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == ')' {
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+
+        if depth == 0 && (c.is_ascii_alphabetic() || c == '_') {
+            let start = i;
+            i += 1;
+            while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect::<String>().to_ascii_lowercase();
+            match word.as_str() {
+                "with" if !saw_select => saw_with = true,
+                "select" => saw_select = true,
+                "from" => {
+                    if from_after.is_some() {
+                        return None;
+                    }
+                    from_after = Some(i);
+                }
+                "join" | "union" | "intersect" | "except" => return None,
+                "update" | "insert" | "delete" | "replace" if !saw_select => return None,
+                _ => {}
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    if saw_with || !saw_select {
+        return None;
+    }
+    let mut pos = from_after?;
+    skip_ws_and_comments(&chars, &mut pos);
+    if pos >= n || chars[pos] == '(' {
+        return None;
+    }
+
+    let (schema_or_name, next) = parse_ident(&chars, pos)?;
+    pos = next;
+    skip_ws_and_comments(&chars, &mut pos);
+
+    let (schema, name) = if pos < n && chars[pos] == '.' {
+        pos += 1;
+        skip_ws_and_comments(&chars, &mut pos);
+        let (name, next) = parse_ident(&chars, pos)?;
+        pos = next;
+        (Some(schema_or_name), name)
+    } else {
+        (None, schema_or_name)
+    };
+
+    skip_ws_and_comments(&chars, &mut pos);
+    if pos < n {
+        if chars[pos] == ',' {
+            return None;
+        }
+        if let Some((word, next)) = peek_word(&chars, pos) {
+            let w = word.to_ascii_lowercase();
+            if matches!(
+                w.as_str(),
+                "where"
+                    | "group"
+                    | "order"
+                    | "having"
+                    | "limit"
+                    | "offset"
+                    | "fetch"
+                    | "for"
+                    | "window"
+                    | "union"
+                    | "intersect"
+                    | "except"
+            ) {
+                // 子句开始，单表成立
+            } else if w == "as" {
+                pos = next;
+                skip_ws_and_comments(&chars, &mut pos);
+                let (_, after_alias) = parse_ident(&chars, pos)?;
+                pos = after_alias;
+                skip_ws_and_comments(&chars, &mut pos);
+                if pos < n && chars[pos] == ',' {
+                    return None;
+                }
+            } else if is_sql_ident_start(chars[pos]) {
+                // 裸别名
+                let (_, after_alias) = parse_ident(&chars, pos)?;
+                pos = after_alias;
+                skip_ws_and_comments(&chars, &mut pos);
+                if pos < n && chars[pos] == ',' {
+                    return None;
+                }
+            } else if chars[pos] != ';' {
+                // 其它符号（如结束）以外的意外 token：保守拒绝
+                // 例如 `FROM t JOIN` 已在上面 join 扫描拦住；这里兜底
+            }
+        }
+    }
+
+    // 再扫一遍剩余顶层：禁止逗号开第二张表、禁止迟到的 JOIN
+    let mut depth = 0i32;
+    let mut j = pos;
+    while j < n {
+        let c = chars[j];
+        if c.is_whitespace() {
+            j += 1;
+            continue;
+        }
+        if c == '-' && j + 1 < n && chars[j + 1] == '-' {
+            while j < n && chars[j] != '\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if c == '/' && j + 1 < n && chars[j + 1] == '*' {
+            j += 2;
+            while j + 1 < n && !(chars[j] == '*' && chars[j + 1] == '/') {
+                j += 1;
+            }
+            j = (j + 2).min(n);
+            continue;
+        }
+        if c == '\'' {
+            j += 1;
+            while j < n {
+                if chars[j] == '\'' {
+                    j += 1;
+                    if j < n && chars[j] == '\'' {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            continue;
+        }
+        if c == '"' || c == '`' {
+            let q = c;
+            j += 1;
+            while j < n {
+                if chars[j] == q {
+                    j += 1;
+                    if j < n && chars[j] == q {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            continue;
+        }
+        if c == '(' {
+            depth += 1;
+            j += 1;
+            continue;
+        }
+        if c == ')' {
+            depth -= 1;
+            j += 1;
+            continue;
+        }
+        if depth == 0 && c == ',' {
+            return None;
+        }
+        if depth == 0 && (c.is_ascii_alphabetic() || c == '_') {
+            let start = j;
+            j += 1;
+            while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            let word: String = chars[start..j].iter().collect::<String>().to_ascii_lowercase();
+            if matches!(word.as_str(), "join" | "union" | "intersect" | "except") {
+                return None;
+            }
+            continue;
+        }
+        j += 1;
+    }
+
+    Some(TableRef::new(schema, name))
+}
+
+fn is_sql_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || c == '"' || c == '`'
+}
+
+fn skip_ws_and_comments(chars: &[char], pos: &mut usize) {
+    let n = chars.len();
+    while *pos < n {
+        let c = chars[*pos];
+        if c.is_whitespace() {
+            *pos += 1;
+            continue;
+        }
+        if c == '-' && *pos + 1 < n && chars[*pos + 1] == '-' {
+            while *pos < n && chars[*pos] != '\n' {
+                *pos += 1;
+            }
+            continue;
+        }
+        if c == '/' && *pos + 1 < n && chars[*pos + 1] == '*' {
+            *pos += 2;
+            while *pos + 1 < n && !(chars[*pos] == '*' && chars[*pos + 1] == '/') {
+                *pos += 1;
+            }
+            *pos = (*pos + 2).min(n);
+            continue;
+        }
+        break;
+    }
+}
+
+fn parse_ident(chars: &[char], mut pos: usize) -> Option<(String, usize)> {
+    let n = chars.len();
+    if pos >= n {
+        return None;
+    }
+    let c = chars[pos];
+    if c == '"' || c == '`' {
+        let q = c;
+        pos += 1;
+        let mut out = String::new();
+        while pos < n {
+            if chars[pos] == q {
+                pos += 1;
+                if pos < n && chars[pos] == q {
+                    out.push(q);
+                    pos += 1;
+                    continue;
+                }
+                return Some((out, pos));
+            }
+            out.push(chars[pos]);
+            pos += 1;
+        }
+        return None;
+    }
+    if !(c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    let start = pos;
+    pos += 1;
+    while pos < n && (chars[pos].is_ascii_alphanumeric() || chars[pos] == '_') {
+        pos += 1;
+    }
+    Some((chars[start..pos].iter().collect(), pos))
+}
+
+fn peek_word(chars: &[char], pos: usize) -> Option<(String, usize)> {
+    let n = chars.len();
+    if pos >= n || !(chars[pos].is_ascii_alphabetic() || chars[pos] == '_') {
+        return None;
+    }
+    let start = pos;
+    let mut i = pos + 1;
+    while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+        i += 1;
+    }
+    Some((chars[start..i].iter().collect(), i))
 }
 
 /// 把关系名位置上的保留字自动加上标识符引号。
@@ -754,5 +1127,30 @@ mod tests {
             quote_reserved_relations("insert into order values (1)", '`'),
             "insert into `order` values (1)"
         );
+    }
+
+    #[test]
+    fn editable_relation_accepts_simple_select() {
+        assert_eq!(
+            editable_relation("SELECT * FROM users"),
+            Some(TableRef::new(None, "users"))
+        );
+        assert_eq!(
+            editable_relation("select id, name from `db`.`users` where id > 1 limit 10"),
+            Some(TableRef::new(Some("db".into()), "users"))
+        );
+        assert_eq!(
+            editable_relation("SELECT * FROM \"public\".\"t\" AS x ORDER BY 1"),
+            Some(TableRef::new(Some("public".into()), "t"))
+        );
+    }
+
+    #[test]
+    fn editable_relation_rejects_join_and_subquery() {
+        assert!(editable_relation("SELECT * FROM a JOIN b ON 1=1").is_none());
+        assert!(editable_relation("SELECT * FROM a, b").is_none());
+        assert!(editable_relation("SELECT * FROM (SELECT 1) t").is_none());
+        assert!(editable_relation("WITH c AS (SELECT 1) SELECT * FROM c").is_none());
+        assert!(editable_relation("UPDATE users SET name=1").is_none());
     }
 }

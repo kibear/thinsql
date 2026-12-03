@@ -33,6 +33,8 @@ pub enum Command {
         cfg: Box<ConnectionConfig>,
         /// 明文密码只在这一次调用中出现，不进入配置、不进入日志
         password: Option<String>,
+        /// SSH 跳板密码（与数据库密码分开）；无则走密钥 / agent
+        ssh_password: Option<String>,
     },
     Disconnect,
     Query {
@@ -217,6 +219,9 @@ fn run(
         }
     };
 
+    // SSH 隧道必须与会话同寿：断开 / 重连时先 drop。
+    let mut tunnel: Option<crate::ssh_tunnel::SshTunnel> = None;
+
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             Command::Shutdown => break,
@@ -224,15 +229,31 @@ fn run(
                 if let Err(err) = provider.disconnect() {
                     tracing::warn!(error = %err.log_summary(), "断开连接失败");
                 }
+                drop(tunnel.take());
                 send(Event::Disconnected);
             }
-            Command::Connect { cfg, password } => {
-                match provider.connect(&cfg, password.as_deref()) {
+            Command::Connect {
+                cfg,
+                password,
+                ssh_password,
+            } => {
+                drop(tunnel.take());
+                let outcome = crate::ssh_tunnel::maybe_open(&cfg, ssh_password.as_deref()).and_then(
+                    |(effective, opened)| {
+                        tunnel = opened;
+                        provider.connect(&effective, password.as_deref())
+                    },
+                );
+                match outcome {
                     Ok(()) => send(Event::Connected),
-                    Err(err) => send(Event::Failed {
-                        request_id: None,
-                        error: err,
-                    }),
+                    Err(err) => {
+                        drop(tunnel.take());
+                        let _ = provider.disconnect();
+                        send(Event::Failed {
+                            request_id: None,
+                            error: err,
+                        });
+                    }
                 }
             }
             Command::Query {
@@ -621,6 +642,7 @@ mod tests {
                     crate::model::DriverKind::Postgres,
                 )),
                 password: None,
+                ssh_password: None,
             })
             .unwrap();
         assert!(matches!(wait_event(&session), Event::Connected));

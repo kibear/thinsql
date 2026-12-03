@@ -8,7 +8,7 @@ use gpui_kit::component::Selectable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::tree::{Tree, TreeEvent, TreeItem, TreeState};
 use gpui_kit::*;
@@ -22,6 +22,7 @@ use crate::state::{AppState, ConnStatus, QueryTab};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarMode {
     Schema,
+    Saved,
     History,
 }
 
@@ -83,7 +84,7 @@ impl SidebarPanel {
         let (items, select_id) = {
             let state = self.state.read(cx);
             let query = self.search.read(cx).value().to_string();
-            let items = build_items(&state.conns, &state.expanded, &query);
+            let items = build_items(&state.conns, &state.expanded, &query, &state.favorites);
             // 优先树点击选中；否则回退到活动表标签
             let select_id = state
                 .tree_selection
@@ -186,6 +187,18 @@ impl SidebarPanel {
                     cx.notify();
                 });
                 match node.clone() {
+                    Some(NodeRef::Conn(conn_id)) => {
+                        // 未连接时单击即连，减少「只能右键连接」的隐蔽感
+                        let idle = state_click.read(app).entry(&conn_id).is_some_and(|e| {
+                            matches!(e.status, ConnStatus::Idle | ConnStatus::Failed(_))
+                        });
+                        if idle {
+                            state_click.update(app, |s, cx| {
+                                s.connect(&conn_id);
+                                cx.notify();
+                            });
+                        }
+                    }
                     Some(NodeRef::Object {
                         conn,
                         schema,
@@ -239,7 +252,6 @@ impl SidebarPanel {
         }
 
         for (ix, entry) in history.into_iter().enumerate() {
-            // 单行摘要：把换行压成空格，避免一条历史占好几行
             let one_line = entry.sql.split_whitespace().collect::<Vec<_>>().join(" ");
             let preview = if one_line.chars().count() > 60 {
                 format!("{}…", one_line.chars().take(60).collect::<String>())
@@ -255,10 +267,12 @@ impl SidebarPanel {
                 )
             };
             let sql = entry.sql.clone();
+            let conn_id = entry.connection_id.clone();
+            let workspace = self.workspace.clone();
+            let sql_copy = sql.clone();
 
             list = list.child(
                 div()
-                    // on_click 属于 StatefulInteractiveElement，必须先给元素一个 id
                     .id(("history-entry", ix))
                     .v_flex()
                     .gap_0p5()
@@ -273,8 +287,13 @@ impl SidebarPanel {
                             .text_color(theme.muted_foreground)
                             .child(meta),
                     )
-                    .on_click(move |_, _, app| {
-                        app.write_to_clipboard(ClipboardItem::new_string(sql.clone()));
+                    .on_click(move |_, window, app| {
+                        workspace.update(app, |ws, cx| {
+                            ws.open_sql_tab(sql.clone(), conn_id.clone(), None, None, window, cx);
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Right, move |_, _, app| {
+                        app.write_to_clipboard(ClipboardItem::new_string(sql_copy.clone()));
                     }),
             );
         }
@@ -291,11 +310,106 @@ impl SidebarPanel {
                     .border_color(theme.border)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(t("点击一条复制 SQL")),
+                    .child(t("点击打开；右键复制 SQL")),
             )
             .child(
                 div()
                     .id("history-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+    }
+
+    fn render_saved(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let query = self.search.read(cx).value().to_ascii_lowercase();
+        let entries: Vec<_> = self
+            .state
+            .read(cx)
+            .saved_queries
+            .recent()
+            .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect();
+
+        let mut list = div().id("saved-list").v_flex().gap_0p5().px_2().py_1();
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(t("还没有保存的查询")),
+            );
+        }
+
+        for (ix, entry) in entries.into_iter().enumerate() {
+            let id = entry.id.clone();
+            let name = entry.name.clone();
+            let conn_label = entry
+                .connection_id
+                .as_deref()
+                .and_then(|cid| self.state.read(cx).entry(cid))
+                .map(|e| e.cfg.name.clone())
+                .unwrap_or_else(|| t("未绑定连接").into());
+            let workspace = self.workspace.clone();
+            let menu_state = self.state.clone();
+            let menu_id = id.clone();
+
+            list = list.child(
+                div()
+                    .id(("saved-entry", ix))
+                    .v_flex()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .hover(|style| style.bg(theme.muted))
+                    .child(div().text_sm().child(name))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(conn_label),
+                    )
+                    .on_click(move |_, window, app| {
+                        let id = id.clone();
+                        workspace.update(app, |ws, cx| {
+                            ws.open_saved_query(&id, window, cx);
+                        });
+                    })
+                    .context_menu(move |menu, _, _| {
+                        let state = menu_state.clone();
+                        let id = menu_id.clone();
+                        menu.item(PopupMenuItem::new(t("删除")).on_click(move |_, _, app| {
+                            let id = id.clone();
+                            state.update(app, |s, cx| {
+                                s.delete_saved_query(&id);
+                                cx.notify();
+                            });
+                        }))
+                    }),
+            );
+        }
+
+        div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(t("点击打开已保存的查询")),
+            )
+            .child(
+                div()
+                    .id("saved-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -320,6 +434,16 @@ impl Render for SidebarPanel {
                     })),
             )
             .child(
+                Button::new("mode-saved")
+                    .ghost()
+                    .selected(self.mode == SidebarMode::Saved)
+                    .label(t("查询"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mode = SidebarMode::Saved;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("mode-history")
                     .ghost()
                     .selected(self.mode == SidebarMode::History)
@@ -336,6 +460,7 @@ impl Render for SidebarPanel {
                 .min_h_0()
                 .child(self.render_tree(cx))
                 .into_any_element(),
+            SidebarMode::Saved => self.render_saved(cx).into_any_element(),
             SidebarMode::History => self.render_history(cx).into_any_element(),
         };
         let (background, foreground, border) = {
@@ -413,6 +538,10 @@ fn build_context_menu(
                 })
                 .unwrap_or((false, false));
 
+            let favorited = state
+                .read(cx)
+                .favorites
+                .contains_connection(&conn_id);
             menu = menu.item(
                 PopupMenuItem::new(if connected { t("断开连接") } else { t("连接") }).on_click({
                     let state = state.clone();
@@ -425,6 +554,24 @@ fn build_context_menu(
                             } else {
                                 state.connect(&id);
                             }
+                            cx.notify();
+                        });
+                    }
+                }),
+            );
+            menu = menu.item(
+                PopupMenuItem::new(if favorited {
+                    t("取消收藏")
+                } else {
+                    t("收藏连接")
+                })
+                .on_click({
+                    let state = state.clone();
+                    let id = conn_id.clone();
+                    move |_, _, app| {
+                        let id = id.clone();
+                        state.update(app, |state, cx| {
+                            state.toggle_favorite_connection(&id);
                             cx.notify();
                         });
                     }
@@ -567,6 +714,30 @@ fn build_context_menu(
                         }
                     }));
                 }
+                let favorited = state
+                    .read(cx)
+                    .favorites
+                    .contains_table(&conn, &table);
+                menu = menu.item(
+                    PopupMenuItem::new(if favorited {
+                        t("取消收藏")
+                    } else {
+                        t("收藏对象")
+                    })
+                    .on_click({
+                        let state = state.clone();
+                        let conn = conn.clone();
+                        let table = table.clone();
+                        move |_, _, app| {
+                            let conn = conn.clone();
+                            let table = table.clone();
+                            state.update(app, |state, cx| {
+                                state.toggle_favorite_table(&conn, table);
+                                cx.notify();
+                            });
+                        }
+                    }),
+                );
             }
             menu
         }

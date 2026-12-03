@@ -53,6 +53,24 @@ pub fn build_sql(kind: DriverKind, table: &TableRef, change: &RowChange) -> Stri
             )
         }
         RowChange::Delete { key } => build_delete(kind, table, key),
+        RowChange::Insert { values, .. } => {
+            let q = kind.identifier_quote();
+            let escape = escape_style(kind);
+            let target = quote_table(kind, table);
+            let cols: Vec<_> = values
+                .iter()
+                .map(|(col, _)| quote_ident(col, q))
+                .collect();
+            let vals: Vec<_> = values
+                .iter()
+                .map(|(_, v)| sql_literal(v, escape))
+                .collect();
+            format!(
+                "INSERT INTO {target} ({}) VALUES ({})",
+                cols.join(", "),
+                vals.join(", ")
+            )
+        }
     }
 }
 
@@ -151,6 +169,25 @@ mod tests {
         RowChange::Delete {
             key: key.into_iter().map(|(c, v)| (c.to_string(), v)).collect(),
         }
+    }
+
+    #[test]
+    fn mysql_insert_quotes_columns_and_values() {
+        let sql = build_sql(
+            DriverKind::MySql,
+            &table(),
+            &RowChange::Insert {
+                draft_id: 1,
+                values: vec![
+                    ("id".into(), Value::Int(1)),
+                    ("name".into(), Value::Text("张三".into())),
+                ],
+            },
+        );
+        assert_eq!(
+            sql,
+            "INSERT INTO `db`.`users` (`id`, `name`) VALUES (1, '张三')"
+        );
     }
 
     #[test]

@@ -406,6 +406,48 @@ pub mod secret {
             )),
         }
     }
+
+    fn ssh_entry_for(cfg: &ConnectionConfig) -> Result<keyring::Entry, Error> {
+        let user = cfg
+            .ssh_secret_ref
+            .clone()
+            .unwrap_or_else(|| crate::model::ssh_secret_ref_for(&cfg.id));
+        keyring::Entry::new(KEYRING_SERVICE, &user)
+            .map_err(|err| Error::with_source(ErrorKind::Config, "打开系统钥匙串失败", err))
+    }
+
+    pub fn store_ssh(cfg: &ConnectionConfig, password: &str) -> Result<(), Error> {
+        let entry = ssh_entry_for(cfg)?;
+        entry
+            .set_password(password)
+            .map_err(|err| Error::with_source(ErrorKind::Config, "写入 SSH 密码失败", err))
+    }
+
+    pub fn load_ssh(cfg: &ConnectionConfig) -> Option<String> {
+        let entry = ssh_entry_for(cfg).ok()?;
+        match entry.get_password() {
+            Ok(pw) => Some(pw),
+            Err(err) => {
+                if !matches!(err, keyring::Error::NoEntry) {
+                    tracing::warn!(error = %err, "读取 SSH 密码失败，按无密码处理");
+                }
+                None
+            }
+        }
+    }
+
+    pub fn delete_ssh(cfg: &ConnectionConfig) -> Result<(), Error> {
+        let entry = ssh_entry_for(cfg)?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(Error::with_source(
+                ErrorKind::Config,
+                "删除 SSH 密码失败",
+                err,
+            )),
+        }
+    }
 }
 
 #[cfg(test)]

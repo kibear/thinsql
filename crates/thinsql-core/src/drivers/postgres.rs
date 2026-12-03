@@ -11,9 +11,9 @@ use postgres::{Client, NoTls};
 
 use crate::error::{Error, ErrorKind, ServerError};
 use crate::model::{
-    ApplyOutcome, ColumnMeta, ConnectionConfig, DriverKind, ForeignKeyMeta, IndexMeta, ObjectKind,
-    ObjectMeta, Page, QueryResult, ResultColumn, RowChange, SchemaMeta, SslMode, TableKind,
-    TableMeta, TableRef,
+    ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, ForeignKeyMeta,
+    IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page, QueryResult, ResultColumn, RowChange,
+    SchemaMeta, SslMode, StructureChange, TableKind, TableMeta, TableRef,
 };
 use crate::provider::{self, CancelToken, Capabilities, DatabaseProvider, EscapeStyle};
 use crate::value::Value;
@@ -235,18 +235,24 @@ impl DatabaseProvider for PostgresProvider {
                 pc.ssl_mode(postgres::config::SslMode::Disable);
             }
             SslMode::Prefer => {
-                // 同步 TLS 连接器尚未接入；显式降级为明文，但要让用户知道。
+                // 同步 rustls 连接器尚未接入（构建环境无 OpenSSL -dev）。
+                // Prefer 降级明文；生产请开 SSH 隧道加密。
                 tracing::warn!(
                     host = %cfg.host,
                     port = cfg.port,
-                    "PostgreSQL TLS 尚未接入，Prefer 已降级为明文连接"
+                    "PostgreSQL Prefer SSL 已降级为明文；请启用 SSH 隧道或改用 Required+隧道"
                 );
                 pc.ssl_mode(postgres::config::SslMode::Disable);
             }
             SslMode::Required => {
-                return Err(Error::unsupported(
-                    "PostgreSQL TLS 尚未接入，无法满足 Required SSL 模式；请改用 Prefer/Disabled",
-                ));
+                if cfg.ssh_enabled {
+                    // 经 SSH 隧道后对端通常是本机明文端口，按 Disable 连本地转发即可。
+                    pc.ssl_mode(postgres::config::SslMode::Disable);
+                } else {
+                    return Err(Error::unsupported(
+                        "PostgreSQL Required SSL 需原生 TLS 连接器；请启用 SSH 隧道，或改用 Prefer/Disabled",
+                    ));
+                }
             }
         }
 
@@ -692,7 +698,7 @@ impl DatabaseProvider for PostgresProvider {
         let mut affected = 0u64;
 
         for change in changes {
-            if change.key().is_empty() {
+            if !matches!(change, RowChange::Insert { .. }) && change.key().is_empty() {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "该表没有主键，无法安全地定位要修改的行",
@@ -707,6 +713,166 @@ impl DatabaseProvider for PostgresProvider {
         tx.commit().map_err(map_pg_error)?;
         Ok(ApplyOutcome { affected })
     }
+
+    fn generate_alter(
+        &mut self,
+        table: &TableRef,
+        change: &StructureChange,
+    ) -> Result<Vec<String>, Error> {
+        Ok(build_postgres_alter(table, change))
+    }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn pg_default_sql(value: &str) -> String {
+    let trimmed = value.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+        || upper == "NULL"
+        || upper == "CURRENT_TIMESTAMP"
+        || upper.starts_with("CURRENT_TIMESTAMP(")
+        || upper == "TRUE"
+        || upper == "FALSE"
+        || trimmed.parse::<i64>().is_ok()
+        || trimmed.parse::<f64>().is_ok()
+    {
+        trimmed.to_string()
+    } else {
+        crate::value::sql_literal(&Value::Text(trimmed.to_string()), EscapeStyle::Standard)
+    }
+}
+
+fn pg_column_definition(column: &ColumnSpec) -> String {
+    let mut parts = vec![quote_ident(&column.name), column.type_sql()];
+    parts.push(if column.nullable {
+        "NULL".into()
+    } else {
+        "NOT NULL".into()
+    });
+    if let Some(default) = &column.default {
+        parts.push(format!("DEFAULT {}", pg_default_sql(default)));
+    }
+    parts.join(" ")
+}
+
+/// PostgreSQL ALTER：删索引 → 列变更 → 建索引。SERIAL/自增不在此轮处理。
+pub fn build_postgres_alter(table: &TableRef, change: &StructureChange) -> Vec<String> {
+    if change.is_empty() {
+        return Vec::new();
+    }
+    let target = Capabilities {
+        escape: EscapeStyle::Standard,
+        identifier_quote: '"',
+        supports_multi_statement: true,
+        supports_transactions: true,
+        has_schema_layer: true,
+        object_kinds: &[],
+    }
+    .quote_table(table);
+    let mut sqls = Vec::new();
+
+    for op in &change.index_ops {
+        if let IndexOp::Drop { name } = op {
+            sqls.push(format!("DROP INDEX IF EXISTS {}", quote_ident(name)));
+        }
+    }
+
+    for op in &change.column_ops {
+        match op {
+            ColumnOp::Drop { name } => {
+                sqls.push(format!(
+                    "ALTER TABLE {target} DROP COLUMN {}",
+                    quote_ident(name)
+                ));
+            }
+            ColumnOp::Add { column } => {
+                sqls.push(format!(
+                    "ALTER TABLE {target} ADD COLUMN {}",
+                    pg_column_definition(column)
+                ));
+                if column.primary_key {
+                    sqls.push(format!(
+                        "ALTER TABLE {target} ADD PRIMARY KEY ({})",
+                        quote_ident(&column.name)
+                    ));
+                }
+            }
+            ColumnOp::Alter {
+                old_name,
+                old_primary_key,
+                column,
+            } => {
+                if old_name != &column.name {
+                    sqls.push(format!(
+                        "ALTER TABLE {target} RENAME COLUMN {} TO {}",
+                        quote_ident(old_name),
+                        quote_ident(&column.name)
+                    ));
+                }
+                sqls.push(format!(
+                    "ALTER TABLE {target} ALTER COLUMN {} TYPE {}",
+                    quote_ident(&column.name),
+                    column.type_sql()
+                ));
+                sqls.push(format!(
+                    "ALTER TABLE {target} ALTER COLUMN {} {}",
+                    quote_ident(&column.name),
+                    if column.nullable {
+                        "DROP NOT NULL"
+                    } else {
+                        "SET NOT NULL"
+                    }
+                ));
+                match &column.default {
+                    Some(v) => sqls.push(format!(
+                        "ALTER TABLE {target} ALTER COLUMN {} SET DEFAULT {}",
+                        quote_ident(&column.name),
+                        pg_default_sql(v)
+                    )),
+                    None => sqls.push(format!(
+                        "ALTER TABLE {target} ALTER COLUMN {} DROP DEFAULT",
+                        quote_ident(&column.name)
+                    )),
+                }
+                if column.primary_key && !*old_primary_key {
+                    sqls.push(format!(
+                        "ALTER TABLE {target} ADD PRIMARY KEY ({})",
+                        quote_ident(&column.name)
+                    ));
+                }
+            }
+        }
+    }
+
+    for op in &change.index_ops {
+        if let IndexOp::Create {
+            name,
+            columns,
+            unique,
+        } = op
+        {
+            let cols = columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let unique = if *unique { "UNIQUE " } else { "" };
+            let idx_name = if name.trim().is_empty() {
+                format!("{}_{}_idx", table.name, columns.first().map(String::as_str).unwrap_or("col"))
+            } else {
+                name.clone()
+            };
+            sqls.push(format!(
+                "CREATE {unique}INDEX {} ON {target} ({cols})",
+                quote_ident(&idx_name)
+            ));
+        }
+    }
+
+    sqls
 }
 
 #[cfg(test)]

@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use gpui_kit::component::tree::TreeItem;
 use thinsql_core::model::ObjectKind;
 
+use thinsql_core::favorites::Favorites;
+
 use crate::i18n::t;
 use crate::state::{ConnEntry, ConnStatus};
 
@@ -102,21 +104,58 @@ fn hit(query: &str, text: &str) -> bool {
 
 /// 用当前状态重建树。展开状态保存在 AppState 里，重建后不会丢失。
 /// 搜索只影响本次渲染：命中节点的祖先临时展开，不改持久化的展开集合。
-pub fn build_items(conns: &[ConnEntry], expanded: &HashSet<String>, query: &str) -> Vec<TreeItem> {
+/// 收藏连接置顶；同组连接聚在一起。
+pub fn build_items(
+    conns: &[ConnEntry],
+    expanded: &HashSet<String>,
+    query: &str,
+    favorites: &Favorites,
+) -> Vec<TreeItem> {
     let query = query.trim().to_lowercase();
     let filtering = !query.is_empty();
     let mut roots = Vec::new();
 
-    for conn in conns {
+    let mut ordered: Vec<&ConnEntry> = conns.iter().collect();
+    ordered.sort_by(|a, b| {
+        let af = favorites.contains_connection(&a.cfg.id);
+        let bf = favorites.contains_connection(&b.cfg.id);
+        bf.cmp(&af)
+            .then_with(|| {
+                a.cfg
+                    .group
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.cfg.group.as_deref().unwrap_or(""))
+            })
+            .then_with(|| a.cfg.name.cmp(&b.cfg.name))
+    });
+
+    let mut last_group: Option<String> = None;
+    for conn in ordered {
+        let group = conn.cfg.group.clone().filter(|g| !g.trim().is_empty());
+        if let Some(g) = &group {
+            if last_group.as_ref() != Some(g) {
+                let label = format!("▸ {g}");
+                roots.push(placeholder(format!("group:{}", g), &label));
+                last_group = Some(g.clone());
+            }
+        } else {
+            last_group = None;
+        }
+
         let conn_kinds = navigator_kinds_for_conn(conn);
         let conn_id = conn_node_id(&conn.cfg.id);
         let conn_hit = filtering && hit(&query, &conn.cfg.name);
-        let mut root =
-            TreeItem::new(conn_id.clone(), conn.cfg.name.clone()).expanded(if filtering {
-                true
-            } else {
-                expanded.contains(&conn_id)
-            });
+        let label = if favorites.contains_connection(&conn.cfg.id) {
+            format!("★ {}", conn.cfg.name)
+        } else {
+            conn.cfg.name.clone()
+        };
+        let mut root = TreeItem::new(conn_id.clone(), label).expanded(if filtering {
+            true
+        } else {
+            expanded.contains(&conn_id)
+        });
 
         if matches!(conn.status, ConnStatus::Connected) {
             for schema in &conn.schemas {
@@ -171,7 +210,18 @@ pub fn build_items(conns: &[ConnEntry], expanded: &HashSet<String>, query: &str)
                             for name in visible {
                                 let id =
                                     object_node_id(&conn.cfg.id, schema, kind, &name);
-                                kind_node = kind_node.child(TreeItem::new(id, name));
+                                let table = thinsql_core::model::TableRef::new(
+                                    Some(schema.clone()),
+                                    name.clone(),
+                                );
+                                let label = if favorites
+                                    .contains_table(&conn.cfg.id, &table)
+                                {
+                                    format!("★ {name}")
+                                } else {
+                                    name
+                                };
+                                kind_node = kind_node.child(TreeItem::new(id, label));
                             }
                         }
                     }
@@ -259,7 +309,12 @@ mod tests {
 
     #[test]
     fn schema_expands_to_kind_groups_not_tables() {
-        let items = build_items(&[connected_conn()], &HashSet::new(), "");
+        let items = build_items(
+            &[connected_conn()],
+            &HashSet::new(),
+            "",
+            &Favorites::default(),
+        );
         let schema = schema_node(&items);
         assert!(schema.is_folder());
         assert!(
@@ -282,7 +337,7 @@ mod tests {
             .entry("public".into())
             .or_default()
             .insert(ObjectKind::Table, vec!["orders".into()]);
-        let items = build_items(&[conn], &HashSet::new(), "");
+        let items = build_items(&[conn], &HashSet::new(), "", &Favorites::default());
         let schema = schema_node(&items);
         let tables = schema
             .children
@@ -303,7 +358,7 @@ mod tests {
             .entry("public".into())
             .or_default()
             .insert(ObjectKind::View, Vec::new());
-        let items = build_items(&[conn], &HashSet::new(), "");
+        let items = build_items(&[conn], &HashSet::new(), "", &Favorites::default());
         let schema = schema_node(&items);
         let views = schema
             .children
@@ -326,7 +381,7 @@ mod tests {
             ObjectKind::Table,
             vec!["orders".into(), "users".into()],
         );
-        let items = build_items(&[conn], &HashSet::new(), "ORD");
+        let items = build_items(&[conn], &HashSet::new(), "ORD", &Favorites::default());
         assert_eq!(items.len(), 1);
         assert!(items[0].is_expanded());
         let schema = schema_node(&items);

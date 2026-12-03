@@ -12,12 +12,14 @@ use gpui_kit::component::dialog::{DialogButtonProps, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use thinsql_core::config::secret;
-use thinsql_core::model::{ConnectionConfig, DriverKind};
+use thinsql_core::model::{ConnectionConfig, DriverKind, SslMode, ssh_secret_ref_for};
 use thinsql_core::provider::Registry;
+use thinsql_core::ssh_tunnel;
 
 use crate::i18n::{t, tr};
 use crate::state::AppState;
@@ -55,7 +57,14 @@ struct FormValues {
     port: String,
     user: String,
     database: String,
+    group: String,
     kind: DriverKind,
+    ssl: SslMode,
+    ssh_enabled: bool,
+    ssh_host: String,
+    ssh_port: String,
+    ssh_user: String,
+    ssh_key_path: String,
 }
 
 /// 把表单值组装成配置。错误信息直接用于通知提示，弹窗保持打开。
@@ -68,6 +77,19 @@ fn assemble_config(
     let port = parse_port(&values.port)?;
     if values.name.trim().is_empty() {
         return Err(t("连接名称不能为空").into());
+    }
+    let ssh_port = if values.ssh_enabled {
+        parse_port(&values.ssh_port).unwrap_or(22)
+    } else {
+        22
+    };
+    if values.ssh_enabled {
+        if values.ssh_host.trim().is_empty() {
+            return Err(t("已启用 SSH，请填写跳板主机").into());
+        }
+        if values.ssh_user.trim().is_empty() {
+            return Err(t("已启用 SSH，请填写跳板用户").into());
+        }
     }
     let mut cfg = match base {
         Some(existing) => {
@@ -87,6 +109,23 @@ fn assemble_config(
     cfg.port = port;
     cfg.user = values.user.clone();
     cfg.database = Some(values.database.clone()).filter(|d| !d.is_empty());
+    cfg.group = Some(values.group.trim().to_string()).filter(|g| !g.is_empty());
+    cfg.ssl = values.ssl;
+    cfg.ssh_enabled = values.ssh_enabled;
+    cfg.ssh_host = values
+        .ssh_enabled
+        .then(|| values.ssh_host.trim().to_string())
+        .filter(|s| !s.is_empty());
+    cfg.ssh_port = ssh_port;
+    cfg.ssh_user = values
+        .ssh_enabled
+        .then(|| values.ssh_user.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let key = values.ssh_key_path.trim();
+    cfg.ssh_key_path = (!key.is_empty()).then(|| key.to_string());
+    if cfg.ssh_secret_ref.is_none() {
+        cfg.ssh_secret_ref = Some(ssh_secret_ref_for(&cfg.id));
+    }
     Ok(cfg)
 }
 
@@ -94,13 +133,66 @@ fn assemble_config(
 fn test_connection_task(
     cfg: ConnectionConfig,
     password: Option<String>,
+    ssh_password: Option<String>,
 ) -> Result<Duration, thinsql_core::Error> {
     let started = Instant::now();
+    let (effective, _tunnel) = ssh_tunnel::maybe_open(&cfg, ssh_password.as_deref())?;
     let mut provider = Registry::create(cfg.kind)?;
-    let outcome = provider.connect(&cfg, password.as_deref());
+    let outcome = provider.connect(&effective, password.as_deref());
     let elapsed = started.elapsed();
     let _ = provider.disconnect();
     outcome.map(|()| elapsed)
+}
+
+struct SslPicker {
+    mode: SslMode,
+}
+
+impl Render for SslPicker {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let modes = [
+            (SslMode::Prefer, t("Prefer（优先）")),
+            (SslMode::Required, t("Required（必须）")),
+            (SslMode::Disabled, t("Disabled（关闭）")),
+        ];
+        let mut row = div().h_flex().gap_1();
+        for (idx, (mode, label)) in modes.into_iter().enumerate() {
+            let selected = self.mode == mode;
+            row = row.child(
+                Button::new(("ssl-mode", idx))
+                    .ghost()
+                    .selected(selected)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mode = mode;
+                        cx.notify();
+                    })),
+            );
+        }
+        row.bg(theme.muted).rounded_md().p_1()
+    }
+}
+
+struct SshToggle {
+    enabled: bool,
+}
+
+impl Render for SshToggle {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Button::new("ssh-toggle")
+            .ghost()
+            .selected(self.enabled)
+            .label(if self.enabled {
+                t("SSH 隧道：开")
+            } else {
+                t("SSH 隧道：关")
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.enabled = !this.enabled;
+                cx.notify();
+            }))
+    }
 }
 
 /// 测试连接的进行中标记。用实体承载，按钮禁用态才能随重绘刷新。
@@ -224,10 +316,85 @@ pub fn open_connection_dialog(
                     .unwrap_or_default(),
             )
     });
+    let group = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(t("分组（可选）"))
+            .default_value(
+                existing_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.group.clone())
+                    .unwrap_or_default(),
+            )
+    });
+    let ssh_host = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(t("跳板主机"))
+            .default_value(
+                existing_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.ssh_host.clone())
+                    .unwrap_or_default(),
+            )
+    });
+    let ssh_port = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(t("跳板端口"))
+            .default_value(
+                existing_cfg
+                    .as_ref()
+                    .map(|cfg| {
+                        if cfg.ssh_port == 0 {
+                            "22".into()
+                        } else {
+                            cfg.ssh_port.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "22".into()),
+            )
+    });
+    let ssh_user = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(t("跳板用户"))
+            .default_value(
+                existing_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.ssh_user.clone())
+                    .unwrap_or_default(),
+            )
+    });
+    let ssh_password = cx.new(|cx| {
+        InputState::new(window, cx).placeholder(if is_edit {
+            t("跳板密码（留空则不修改）")
+        } else {
+            t("跳板密码（可空，优先密钥）")
+        })
+    });
+    let ssh_key = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(t("私钥路径（可空）"))
+            .default_value(
+                existing_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.ssh_key_path.clone())
+                    .unwrap_or_default(),
+            )
+    });
 
     let kind_picker = cx.new(|_| KindPicker {
         kind,
         port: port.clone(),
+    });
+    let ssl_picker = cx.new(|_| SslPicker {
+        mode: existing_cfg
+            .as_ref()
+            .map(|cfg| cfg.ssl)
+            .unwrap_or_default(),
+    });
+    let ssh_toggle = cx.new(|_| SshToggle {
+        enabled: existing_cfg
+            .as_ref()
+            .map(|cfg| cfg.ssh_enabled)
+            .unwrap_or(false),
     });
 
     let test_state = cx.new(|_| TestState { running: false });
@@ -238,7 +405,15 @@ pub fn open_connection_dialog(
     let save_user = user.clone();
     let save_password = password.clone();
     let save_database = database.clone();
+    let save_group = group.clone();
     let save_kind = kind_picker.clone();
+    let save_ssl = ssl_picker.clone();
+    let save_ssh_toggle = ssh_toggle.clone();
+    let save_ssh_host = ssh_host.clone();
+    let save_ssh_port = ssh_port.clone();
+    let save_ssh_user = ssh_user.clone();
+    let save_ssh_password = ssh_password.clone();
+    let save_ssh_key = ssh_key.clone();
     let save_test_state = test_state.clone();
 
     window.open_dialog(cx, move |dialog, _, app| {
@@ -251,18 +426,54 @@ pub fn open_connection_dialog(
         let user = save_user.clone();
         let password = save_password.clone();
         let database = save_database.clone();
+        let group = save_group.clone();
         let kind_picker = save_kind.clone();
+        let ssl_picker = save_ssl.clone();
+        let ssh_toggle = save_ssh_toggle.clone();
+        let ssh_host = save_ssh_host.clone();
+        let ssh_port = save_ssh_port.clone();
+        let ssh_user = save_ssh_user.clone();
+        let ssh_password = save_ssh_password.clone();
+        let ssh_key = save_ssh_key.clone();
         let test_state = save_test_state.clone();
+        let ssh_on = ssh_toggle.read(app).enabled;
 
-        // 测试连接：用当前表单值做一次临时握手，不保存配置、不写钥匙串。
-        let test_button = {
+        let read_form = {
             let name = name.clone();
             let host = host.clone();
             let port = port.clone();
             let user = user.clone();
             let database = database.clone();
+            let group = group.clone();
             let kind_picker = kind_picker.clone();
+            let ssl_picker = ssl_picker.clone();
+            let ssh_toggle = ssh_toggle.clone();
+            let ssh_host = ssh_host.clone();
+            let ssh_port = ssh_port.clone();
+            let ssh_user = ssh_user.clone();
+            let ssh_key = ssh_key.clone();
+            move |app: &App| FormValues {
+                name: name.read(app).value().to_string(),
+                host: host.read(app).value().to_string(),
+                port: port.read(app).value().to_string(),
+                user: user.read(app).value().to_string(),
+                database: database.read(app).value().to_string(),
+                group: group.read(app).value().to_string(),
+                kind: kind_picker.read(app).kind,
+                ssl: ssl_picker.read(app).mode,
+                ssh_enabled: ssh_toggle.read(app).enabled,
+                ssh_host: ssh_host.read(app).value().to_string(),
+                ssh_port: ssh_port.read(app).value().to_string(),
+                ssh_user: ssh_user.read(app).value().to_string(),
+                ssh_key_path: ssh_key.read(app).value().to_string(),
+            }
+        };
+
+        // 测试连接：用当前表单值做一次临时握手，不保存配置、不写钥匙串。
+        let test_button = {
+            let read_form = read_form.clone();
             let password = password.clone();
+            let ssh_password = ssh_password.clone();
             let base_cfg = base_cfg.clone();
             let test_state = test_state.clone();
             Button::new("test-connection")
@@ -272,14 +483,7 @@ pub fn open_connection_dialog(
                     if test_state.read(app).running {
                         return;
                     }
-                    let values = FormValues {
-                        name: name.read(app).value().to_string(),
-                        host: host.read(app).value().to_string(),
-                        port: port.read(app).value().to_string(),
-                        user: user.read(app).value().to_string(),
-                        database: database.read(app).value().to_string(),
-                        kind: kind_picker.read(app).kind,
-                    };
+                    let values = read_form(app);
                     let cfg = match assemble_config(base_cfg.clone(), &values, default_read_only) {
                         Ok(cfg) => cfg,
                         Err(message) => {
@@ -287,12 +491,17 @@ pub fn open_connection_dialog(
                             return;
                         }
                     };
-                    // 新建时用输入的密码；编辑模式留空则沿用钥匙串里已保存的密码
                     let password = password.read(app).value().to_string();
                     let password = if password.is_empty() {
                         secret::load(&cfg)
                     } else {
                         Some(password)
+                    };
+                    let ssh_password = ssh_password.read(app).value().to_string();
+                    let ssh_password = if ssh_password.is_empty() {
+                        secret::load_ssh(&cfg)
+                    } else {
+                        Some(ssh_password)
                     };
 
                     test_state.update(app, |state, cx| {
@@ -302,10 +511,9 @@ pub fn open_connection_dialog(
                     window.push_notification(Notification::info(t("正在测试连接…")), app);
 
                     let handle = window.window_handle();
-                    let task = app
-                        .background_executor()
-                        .spawn(async move { test_connection_task(cfg, password) });
-                    // on_click 是 Fn 闭包，会被多次调用；异步回调必须持有自己的句柄
+                    let task = app.background_executor().spawn(async move {
+                        test_connection_task(cfg, password, ssh_password)
+                    });
                     let test_state = test_state.clone();
                     app.spawn(async move |cx| {
                         let outcome = task.await;
@@ -334,27 +542,14 @@ pub fn open_connection_dialog(
                 })
         };
 
-        // 保存：校验表单 → 写配置并自动连接。回车确认与「保存」按钮共用。
-        // 实体句柄在这里克隆一份：闭包 move 走之后，表单区域还要继续用。
         let save: Rc<dyn Fn(&mut Window, &mut App) -> bool> = {
-            let name = name.clone();
-            let host = host.clone();
-            let port = port.clone();
-            let user = user.clone();
-            let database = database.clone();
-            let kind_picker = kind_picker.clone();
+            let read_form = read_form.clone();
             let password = password.clone();
+            let ssh_password = ssh_password.clone();
             let base_cfg = base_cfg.clone();
             let state = state.clone();
             Rc::new(move |window, app| {
-                let values = FormValues {
-                    name: name.read(app).value().to_string(),
-                    host: host.read(app).value().to_string(),
-                    port: port.read(app).value().to_string(),
-                    user: user.read(app).value().to_string(),
-                    database: database.read(app).value().to_string(),
-                    kind: kind_picker.read(app).kind,
-                };
+                let values = read_form(app);
                 let cfg = match assemble_config(base_cfg.clone(), &values, default_read_only) {
                     Ok(cfg) => cfg,
                     Err(message) => {
@@ -363,8 +558,13 @@ pub fn open_connection_dialog(
                     }
                 };
                 let password = password.read(app).value().to_string();
+                let ssh_password = ssh_password.read(app).value().to_string();
                 state.update(app, |state, cx| {
-                    state.save_connection(cfg, Some(&password));
+                    state.save_connection(
+                        cfg,
+                        Some(&password),
+                        Some(&ssh_password),
+                    );
                     cx.notify();
                 });
                 true
@@ -373,7 +573,7 @@ pub fn open_connection_dialog(
 
         dialog
             .title(if is_edit { t("编辑连接") } else { t("新建连接") })
-            .w(px(420.))
+            .w(px(460.))
             .footer(
                 DialogFooter::new()
                     .child(test_button)
@@ -414,7 +614,23 @@ pub fn open_connection_dialog(
                     .child(field(t("端口"), &port))
                     .child(field(t("用户名"), &user))
                     .child(field(t("密码"), &password))
-                    .child(field(t("默认库"), &database)),
+                    .child(field(t("默认库"), &database))
+                    .child(field(t("分组"), &group))
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_xs().child(t("SSL 模式")))
+                            .child(ssl_picker.clone()),
+                    )
+                    .child(ssh_toggle.clone())
+                    .when(ssh_on, |form| {
+                        form.child(field(t("跳板主机"), &ssh_host))
+                            .child(field(t("跳板端口"), &ssh_port))
+                            .child(field(t("跳板用户"), &ssh_user))
+                            .child(field(t("跳板密码"), &ssh_password))
+                            .child(field(t("私钥路径"), &ssh_key))
+                    }),
             )
     });
 }
@@ -483,7 +699,14 @@ mod tests {
             port: port.into(),
             user: "root".into(),
             database: String::new(),
+            group: String::new(),
             kind: DriverKind::MySql,
+            ssl: thinsql_core::model::SslMode::Prefer,
+            ssh_enabled: false,
+            ssh_host: String::new(),
+            ssh_port: "22".into(),
+            ssh_user: String::new(),
+            ssh_key_path: String::new(),
         }
     }
 

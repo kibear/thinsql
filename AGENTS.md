@@ -38,7 +38,10 @@ scripts/dev-setup-linux.sh    # 首次构建必跑：native/lib 软链
 3. **统一 Value**：UI 与公共层只认 `thinsql_core::Value`，不暴露驱动原生类型。
 4. **UI 不持 DB 句柄**：连接状态、结果、待提交改动都在 `AppState` / `QueryTab`；面板只读实体、发操作。
 5. **多标签归属**：请求带 `RequestId`，结果必须写回发起它的标签，禁止按「当前连接」丢弃非活动标签结果。
-6. **文案走 i18n**：用户可见字符串用 `t` / `tr`（中文原文为 key）；语言启动时定，不热切换。
+6. **文案走 i18n（缺一不可）**：
+   - 凡用户可见字符串（按钮、菜单、状态栏、通知、对话框、错误提示）必须用 `t` / `tr`，中文原文为 key。
+   - **同时**在 [`crates/thinsql-app/src/i18n.rs`](crates/thinsql-app/src/i18n.rs) 的 `EN` 表登记英文；只写 `t("…")` 不登记 = 英文界面仍显示中文，算未完成。
+   - 语言启动时定，不热切换。新增文案的 checklist：调用点 → `i18n.rs` EN 条目 → 必要时按文件分区注释归类。
 7. **新增数据库**：只加 `drivers/<name>.rs` + `create` 一行，不向公共层扩散分支。
 
 ## 功能 → 入口
@@ -87,6 +90,7 @@ THINSQL_TEST_PG=1 THINSQL_TEST_PG_PASS=root \
 - UI / 布局 / 组件：先读 `.cursor/skills/gpui-kit` 与 `gpui-kit-design-guides`；Rust 惯用法与测试见同目录 `rust-patterns`、`rust-testing`。
 - 改动保持最小：只动完成任务所需的文件；未明确要求不要 commit / push。
 - 文档与用户沟通默认中文；代码标识符、命令、错误信息保持原文。
+- **UI 文案交付前自检**：`rg 't\\(|tr\\(' 改动文件` 对照 `i18n.rs`，确认每个新 key 都有 EN；遗漏按硬性约束第 6 条补齐后再收工。
 
 ## 已知坑
 

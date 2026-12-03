@@ -10,11 +10,15 @@ pub mod drivers;
 pub mod edit;
 pub mod error;
 pub mod export;
+pub mod favorites;
 pub mod history;
 pub mod model;
 pub mod provider;
+pub mod saved_queries;
 pub mod session;
 pub mod sql;
+pub mod sql_format;
+pub mod ssh_tunnel;
 pub mod value;
 
 pub use drivers::{
@@ -24,7 +28,10 @@ pub use drivers::{
 };
 pub use edit::{build_delete, build_sql, build_sqls, build_structure_sql};
 pub use error::{Error, ErrorKind, ServerError};
+pub use favorites::{Favorite, Favorites};
 pub use history::{History, HistoryEntry};
+pub use saved_queries::{SavedQueries, SavedQuery, new_saved_query_id};
+pub use sql_format::format_sql;
 pub use model::{
     ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, ForeignKeyMeta,
     IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page, QueryResult, ResultColumn, RowChange,
