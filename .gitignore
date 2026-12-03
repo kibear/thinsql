@@ -26,3 +26,4 @@ rustc-ice-*.txt
 /native/lib
 .codegraph
 .hermes
+.codebuddy
