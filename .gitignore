@@ -27,3 +27,6 @@ rustc-ice-*.txt
 .codegraph
 .hermes
 .codebuddy
+.cursor
+.claude
+.codex
