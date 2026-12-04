@@ -25,12 +25,23 @@ pub fn navigator_object_kinds(kind: DriverKind) -> &'static [ObjectKind] {
             ObjectKind::Sequence,
             ObjectKind::Trigger,
         ],
-        DriverKind::Oracle => &[],
+        DriverKind::Oracle => &[
+            ObjectKind::Table,
+            ObjectKind::View,
+            ObjectKind::MaterializedView,
+            ObjectKind::Procedure,
+            ObjectKind::Function,
+            ObjectKind::Sequence,
+            ObjectKind::Trigger,
+        ],
     }
 }
 
 
+pub mod agent;
+pub mod catalog;
 pub mod mysql;
+pub mod oracle;
 pub mod pg_numeric;
 pub mod postgres;
 
@@ -39,7 +50,7 @@ pub fn create(kind: DriverKind) -> Result<Box<dyn DatabaseProvider>, Error> {
     match kind {
         DriverKind::MySql => Ok(Box::new(mysql::MySqlProvider::new())),
         DriverKind::Postgres => Ok(Box::new(postgres::PostgresProvider::new())),
-        DriverKind::Oracle => Err(Error::unsupported("Oracle 驱动将在二期接入")),
+        DriverKind::Oracle => Ok(Box::new(oracle::OracleProvider::new())),
     }
 }
 
@@ -239,6 +250,11 @@ mod tests {
         assert!(common_column_types(DriverKind::MySql).contains(&"VARCHAR"));
         assert!(common_column_types(DriverKind::Postgres).contains(&"varchar"));
         assert_eq!(default_column_type(DriverKind::MySql), "VARCHAR");
+        assert!(
+            !navigator_object_kinds(DriverKind::Oracle).is_empty(),
+            "Oracle 侧栏对象分组不能为空"
+        );
+        assert_eq!(default_column_type(DriverKind::Oracle), "VARCHAR2");
     }
 
     #[test]

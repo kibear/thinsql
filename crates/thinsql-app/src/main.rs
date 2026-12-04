@@ -24,6 +24,9 @@ fn window_options() -> WindowOptions {
 fn main() {
     perf::mark_start();
 
+    // mysql(ring) + oracledb(aws-lc-rs) 并存时 rustls 不会自动选后端，TLS 握手会失败。
+    thinsql_core::ensure_rustls_crypto_provider();
+
     // 必须在读写配置之前抢锁：两个实例同时跑会互相覆盖配置文件
     let _instance = match single_instance::InstanceGuard::acquire(
         single_instance::InstanceGuard::default_path(),

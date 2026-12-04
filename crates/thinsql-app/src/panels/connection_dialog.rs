@@ -213,7 +213,7 @@ impl Render for KindPicker {
             .h_flex()
             .gap_1()
             .children(
-                [DriverKind::MySql, DriverKind::Postgres]
+                [DriverKind::MySql, DriverKind::Postgres, DriverKind::Oracle]
                     .into_iter()
                     .map(|kind| {
                         let port = self.port.clone();
@@ -308,7 +308,11 @@ pub fn open_connection_dialog(
     });
     let database = cx.new(|cx| {
         InputState::new(window, cx)
-            .placeholder(t("默认库（可空）"))
+            .placeholder(if kind == DriverKind::Oracle {
+                t("服务名（必填）")
+            } else {
+                t("默认库（可空）")
+            })
             .default_value(
                 existing_cfg
                     .as_ref()
@@ -614,7 +618,14 @@ pub fn open_connection_dialog(
                     .child(field(t("端口"), &port))
                     .child(field(t("用户名"), &user))
                     .child(field(t("密码"), &password))
-                    .child(field(t("默认库"), &database))
+                    .child(field(
+                        if kind_picker.read(app).kind == DriverKind::Oracle {
+                            t("服务名")
+                        } else {
+                            t("默认库")
+                        },
+                        &database,
+                    ))
                     .child(field(t("分组"), &group))
                     .child(
                         div()

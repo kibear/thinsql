@@ -1,10 +1,10 @@
 # ThinSQL
-**Lightweight desktop SQL client for MySQL & PostgreSQL** — fast startup, low memory, no Electron / WebView / JVM.
+**Lightweight desktop SQL client for MySQL, PostgreSQL & Oracle** — fast startup, low memory, no Electron / WebView / JVM.
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-gpui--kit-0A7EA4.svg)](https://crates.io/crates/gpui-kit)
 [![Status](https://img.shields.io/badge/status-early%20preview-yellow.svg)](#status)
-> Native Rust database GUI · MySQL client · PostgreSQL client · SQL editor · table browser · schema editor
+> Native Rust database GUI · MySQL client · PostgreSQL client · Oracle client · SQL editor · table browser · schema editor
 [English](#thinsql) · [中文](#thinsql-轻量数据库客户端)
 ---
 ## Why ThinSQL?
@@ -15,7 +15,7 @@ Most database IDEs ship a browser engine or a JVM. ThinSQL is a **single native 
 | Process model | One process | Often multi-process |
 | Goal | Fast & thin | Feature-maximal |
 ## Features
-- **MySQL** and **PostgreSQL** connections (Oracle planned)
+- **MySQL**, **PostgreSQL**, and **Oracle** connections (Oracle via official `oracledb` thin driver; no Instant Client)
 - Connection tree: schemas, tables, views, and other objects
 - Multi-tab SQL workspace with syntax-aware editing
 - Table data preview with paging; cell edits with pending-change commit
@@ -72,6 +72,9 @@ THINSQL_TEST_MYSQL=1 THINSQL_TEST_MYSQL_PASS=root \
   cargo test -p thinsql-core --test mysql_integration
 THINSQL_TEST_PG=1 THINSQL_TEST_PG_PASS=root \
   cargo test -p thinsql-core --test postgres_integration
+THINSQL_TEST_ORACLE=1 THINSQL_TEST_ORACLE_PASS=oracle \
+  THINSQL_TEST_ORACLE_SERVICE=FREEPDB1 \
+  cargo test -p thinsql-core --test oracle_integration
 ```
 A `.desktop` entry lives under [`packaging/thinsql.desktop`](packaging/thinsql.desktop).
 ## Architecture (short)
@@ -86,15 +89,15 @@ Contributor notes for agents and humans: [`AGENTS.md`](AGENTS.md).
 ---
 ## GitHub Topics (suggested)
 When publishing the repo, set **About** description to something like:
-> Lightweight native desktop SQL client for MySQL and PostgreSQL, written in Rust (gpui). Fast startup, low memory, no Electron.
+> Lightweight native desktop SQL client for MySQL, PostgreSQL and Oracle, written in Rust (gpui). Fast startup, low memory, no Electron.
 Suggested topics:
-`sql` `mysql` `postgresql` `database` `database-client` `sql-client` `desktop` `gui` `rust` `gpui` `lightweight` `db-tool`
+`sql` `mysql` `postgresql` `oracle` `database` `database-client` `sql-client` `desktop` `gui` `rust` `gpui` `lightweight` `db-tool`
 ---
 ## ThinSQL 轻量数据库客户端
-**面向 MySQL / PostgreSQL 的轻量桌面 SQL 客户端**：启动快、内存省，无 Electron / WebView / JVM。
+**面向 MySQL / PostgreSQL / Oracle 的轻量桌面 SQL 客户端**：启动快、内存省，无 Electron / WebView / JVM。
 用 Rust + [gpui-kit](https://crates.io/crates/gpui-kit) 做原生界面，单进程管理连接、浏览库表、执行 SQL、编辑行数据与表结构。
 ### 功能概览
-- 支持 **MySQL**、**PostgreSQL**（Oracle 规划中）
+- 支持 **MySQL**、**PostgreSQL**、**Oracle**（官方 `oracledb` thin，无需 Instant Client）
 - 连接树：库 / schema、表、视图等对象
 - 多标签 SQL 工作区
 - 表数据分页预览；单元格编辑后统一提交

@@ -6,6 +6,7 @@
 //! - 对外只暴露统一的 [`Value`] 值模型，UI 不需要认识任何数据库原生类型。
 
 pub mod config;
+pub mod crypto_provider;
 pub mod drivers;
 pub mod edit;
 pub mod error;
@@ -21,10 +22,19 @@ pub mod sql_format;
 pub mod ssh_tunnel;
 pub mod value;
 
+pub use crypto_provider::ensure_rustls_crypto_provider;
+pub use drivers::catalog::{
+    clear_pending_restart, drivers_dir, is_pending_restart, list_drivers, list_drivers_in,
+    mark_pending_restart, DriverEntry, DriverSource, DriverStatus, AGENT_PROTOCOL_VERSION,
+    BUILTIN_MYSQL_VERSION, BUILTIN_ORACLE_VERSION, BUILTIN_POSTGRES_VERSION,
+};
 pub use drivers::{
     common_charsets, common_collations, common_column_types, default_column_type,
     default_length_for_type, navigator_object_kinds, type_allows_auto_increment, type_uses_charset,
     type_uses_length,
+};
+pub use drivers::agent::{
+    install_from_dir, install_from_zip, uninstall, AgentManifest, AgentProvider,
 };
 pub use edit::{build_delete, build_sql, build_sqls, build_structure_sql};
 pub use error::{Error, ErrorKind, ServerError};

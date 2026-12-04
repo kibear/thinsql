@@ -267,6 +267,9 @@ fn run_query(
 
 impl DatabaseProvider for MySqlProvider {
     fn connect(&mut self, cfg: &ConnectionConfig, password: Option<&str>) -> Result<(), Error> {
+        // Prefer/Required 走 rustls；与 oracledb 并存时必须先选定 CryptoProvider。
+        crate::crypto_provider::ensure_rustls_crypto_provider();
+
         let mut builder = OptsBuilder::new()
             .ip_or_hostname(Some(cfg.host.clone()))
             .tcp_port(cfg.port)

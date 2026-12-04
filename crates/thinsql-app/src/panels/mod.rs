@@ -1,4 +1,5 @@
 pub mod connection_dialog;
+pub mod driver_manager;
 pub mod editor;
 pub mod results;
 pub mod save_query_dialog;

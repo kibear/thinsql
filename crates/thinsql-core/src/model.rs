@@ -75,10 +75,16 @@ pub fn table_preview_sql(
         Some(expr) => format!(" WHERE {expr}"),
         None => String::new(),
     };
-    format!(
-        "SELECT * FROM {target}{where_clause} LIMIT {} OFFSET {}",
-        page.limit, page.offset
-    )
+    match kind {
+        DriverKind::Oracle => format!(
+            "SELECT * FROM {target}{where_clause} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+            page.offset, page.limit
+        ),
+        DriverKind::MySql | DriverKind::Postgres => format!(
+            "SELECT * FROM {target}{where_clause} LIMIT {} OFFSET {}",
+            page.limit, page.offset
+        ),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -195,19 +201,21 @@ impl fmt::Display for TableRef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaMeta {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TableKind {
     Table,
     View,
 }
 
 /// 侧栏对象分组种类。方言通过 Capabilities 声明支持哪些。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ObjectKind {
     Table,
     View,
@@ -253,7 +261,7 @@ impl ObjectKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableMeta {
     pub schema: Option<String>,
     pub name: String,
@@ -263,14 +271,14 @@ pub struct TableMeta {
 }
 
 /// 侧栏对象节点的轻量元数据。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectMeta {
     pub schema: Option<String>,
     pub name: String,
     pub kind: ObjectKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnMeta {
     pub name: String,
     /// 数据库原生类型名，原样展示
@@ -361,14 +369,14 @@ impl StructureChange {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexMeta {
     pub name: String,
     pub columns: Vec<String>,
     pub unique: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForeignKeyMeta {
     pub name: String,
     pub columns: Vec<String>,
@@ -377,7 +385,7 @@ pub struct ForeignKeyMeta {
 }
 
 /// 分页参数。默认只取一页，绝不静默全量拉取。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     pub offset: u64,
     pub limit: u32,
@@ -411,7 +419,7 @@ impl Page {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultColumn {
     pub name: String,
     pub type_name: String,
@@ -445,7 +453,8 @@ impl QueryResult {
 }
 
 /// 一条行级改动：`Update` / `Delete` 靠主键定位；`Insert` 是待插入的整行草稿。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RowChange {
     Update {
         key: Vec<(String, Value)>,
@@ -472,7 +481,7 @@ impl RowChange {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyOutcome {
     pub affected: u64,
 }
@@ -516,6 +525,20 @@ mod tests {
             None,
         );
         assert_eq!(sql, "SELECT * FROM \"db\".\"users\" LIMIT 50 OFFSET 100");
+
+        let sql = table_preview_sql(
+            DriverKind::Oracle,
+            &table,
+            Page {
+                offset: 100,
+                limit: 50,
+            },
+            None,
+        );
+        assert_eq!(
+            sql,
+            "SELECT * FROM \"db\".\"users\" OFFSET 100 ROWS FETCH NEXT 50 ROWS ONLY"
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use crate::i18n::{t, tr};
 use crate::panels::connection_dialog::open_connection_dialog;
+use crate::panels::driver_manager::open_driver_manager;
 use crate::panels::settings_dialog::open_settings_dialog;
 use crate::panels::sidebar::SidebarPanel;
 use crate::panels::workspace::WorkspacePanel;
@@ -57,6 +58,7 @@ impl Shell {
         };
         let dialog_state = self.state.clone();
         let settings_state = self.state.clone();
+        let drivers_state = self.state.clone();
 
         TitleBar::new().child(
             div()
@@ -94,6 +96,14 @@ impl Shell {
                         })),
                 )
                 .child(div().flex_1())
+                .child(
+                    Button::new("open-drivers")
+                        .ghost()
+                        .label(t("驱动管理"))
+                        .on_click(move |_, window, app| {
+                            open_driver_manager(drivers_state.clone(), window, app);
+                        }),
+                )
                 .child(Button::new("open-settings").ghost().label(t("设置")).on_click(
                     move |_, window, app| {
                         open_settings_dialog(settings_state.clone(), window, app);

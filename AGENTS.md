@@ -9,14 +9,17 @@
 
 - Rust edition **2024**（workspace）
 - UI：`gpui-kit = "=0.11.0"`（Zed gpui，非 WebView）
-- DB：MySQL（`mysql` + rustls）、PostgreSQL（`postgres`）；Oracle 规划中
+- DB：MySQL（`mysql` + rustls）、PostgreSQL（`postgres`）、Oracle（官方 `oracledb` thin，无需 Instant Client；当前为 beta）
+- 可选 Agent 驱动：独立进程 + JSON-RPC（stdin/stdout），可离线 ZIP 安装；**不**走 JDBC，**不**把内置三种库拆成 Agent
 
 ## 目录职责
 
 ```
 crates/thinsql-core/          # 与 UI 解耦：驱动、值模型、配置、会话线程
   src/drivers/                # 唯一允许出现方言知识的地方
-  src/provider.rs             # DatabaseProvider trait / Capabilities
+  src/drivers/catalog.rs      # 内置/Agent 驱动目录条目
+  src/drivers/agent/          # 可选 Agent：安装、协议、AgentProvider
+  src/provider.rs             # DatabaseProvider trait / Capabilities / Registry
   src/session.rs              # 一连接 = 一工作线程 + Command/Event channel
   src/model.rs / value.rs     # 公共模型与统一 Value
   src/edit.rs / sql.rs        # 行编辑 SQL、方言无关 SQL 辅助
@@ -25,9 +28,11 @@ crates/thinsql-app/           # gpui-kit UI
   src/state.rs                # AppState：发命令 → 轮询事件 → 更新视图模型
   src/shell.rs                # 顶栏 + 侧栏 + 工作区壳
   src/panels/                 # sidebar / workspace / editor / results / structure / dialogs
+  src/panels/driver_manager.rs # 驱动管理（内置只读 + Agent 导入/卸载）
   src/i18n.rs                 # 界面文案（中文 key → 英文）
   src/platform_x11.rs         # X11 WM_CLASS 补设
 tools/ime-probe/              # X11 注入验证工具（非产品代码）
+tools/fake-agent/             # Agent 协议假驱动（测试用）
 scripts/dev-setup-linux.sh    # 首次构建必跑：native/lib 软链
 ```
 
@@ -42,7 +47,8 @@ scripts/dev-setup-linux.sh    # 首次构建必跑：native/lib 软链
    - 凡用户可见字符串（按钮、菜单、状态栏、通知、对话框、错误提示）必须用 `t` / `tr`，中文原文为 key。
    - **同时**在 [`crates/thinsql-app/src/i18n.rs`](crates/thinsql-app/src/i18n.rs) 的 `EN` 表登记英文；只写 `t("…")` 不登记 = 英文界面仍显示中文，算未完成。
    - 语言启动时定，不热切换。新增文案的 checklist：调用点 → `i18n.rs` EN 条目 → 必要时按文件分区注释归类。
-7. **新增数据库**：只加 `drivers/<name>.rs` + `create` 一行，不向公共层扩散分支。
+7. **新增数据库**：内置库只加 `drivers/<name>.rs` + `create` 一行，不向公共层扩散分支。可选扩展库走 Agent 通道（`drivers/agent/` + 安装包），不把 MySQL/PG/Oracle 改成可热换进程。
+8. **混合驱动**：内置驱动随应用发版；Agent 装到 `THINSQL_DRIVERS_DIR` 或 `~/.local/share/thinsql/drivers/<id>/`，替换后标「待重启」，重连或重启应用生效。本期连接对话框不暴露 Agent 库。设计见 `docs/superpowers/specs/2026-12-03-hybrid-driver-manager-design.md`。
 
 ## 功能 → 入口
 
@@ -55,6 +61,7 @@ scripts/dev-setup-linux.sh    # 首次构建必跑：native/lib 软链
 | 结果网格 / 单元格编辑提交 | `panels/results.rs`、`edit.rs`、`session` Apply |
 | 表结构查看与 DDL 编辑 | `panels/structure.rs`、`session` Load/ApplyStructure、驱动元数据 |
 | 设置 / 主题 / 语言 | `panels/settings_dialog.rs`、`theme.rs`、`i18n.rs`、`config.rs` |
+| 驱动管理 / Agent 安装 | `panels/driver_manager.rs`、`drivers/catalog.rs`、`drivers/agent/` |
 | 预览 SQL / 保留字引号 | `model::table_preview_sql`、`sql.rs` |
 | X11 窗口类 / 输入法 | `platform_x11.rs`；IME 探针见 `tools/ime-probe` |
 
@@ -65,6 +72,7 @@ scripts/dev-setup-linux.sh    # 首次构建必跑：native/lib 软链
 ```bash
 ./scripts/dev-setup-linux.sh          # 首次必须：native/lib 软链
 cargo test -p thinsql-core            # 单元测试（含 session 假驱动）
+cargo test -p thinsql-fake-agent      # Agent 协议端到端（假驱动）
 cargo test -p thinsql-app             # UI/状态相关单测
 cargo build --release -p thinsql-app
 ```
@@ -79,10 +87,15 @@ THINSQL_TEST_MYSQL=1 THINSQL_TEST_MYSQL_PASS=root \
 
 THINSQL_TEST_PG=1 THINSQL_TEST_PG_PASS=root \
   cargo test -p thinsql-core --test postgres_integration
+
+THINSQL_TEST_ORACLE=1 THINSQL_TEST_ORACLE_PASS=oracle \
+  THINSQL_TEST_ORACLE_SERVICE=FREEPDB1 \
+  cargo test -p thinsql-core --test oracle_integration
 ```
 
 - MySQL：独立库 `thinsql_it` / `thinsql_it_edit`，测完删除  
 - PostgreSQL：独立 schema `thinsql_it`，`DROP CASCADE`
+- Oracle：当前用户下 `THINSQL_IT_*` 表/序列，测完 `DROP … PURGE`；`database` 字段填 Service Name；无需 Instant Client（官方 `oracledb` thin，当前 beta）
 
 ## Agent 工作方式
 
@@ -97,6 +110,7 @@ THINSQL_TEST_PG=1 THINSQL_TEST_PG_PASS=root \
 - gpui X11 窗口默认不设 `WM_CLASS`：启动后由 `platform_x11.rs` 按 PID 递归查找补设（WM 会重父化）。
 - 中文输入走 XIM：可提交中文，预编辑残留尚未人工复核完毕。
 - 密码只经 `Command::Connect` 明文一次，不进配置/日志；持久化走系统钥匙串。
+- `mysql`（rustls+ring）与 `oracledb`（rustls 默认 aws-lc-rs）并存时必须调用 `ensure_rustls_crypto_provider()`，否则 MySQL Prefer/Required SSL 会在握手阶段失败。
 
 ## 延伸阅读
 

@@ -138,6 +138,15 @@ impl Registry {
     pub fn create(kind: DriverKind) -> Result<Box<dyn DatabaseProvider>, Error> {
         crate::drivers::create(kind)
     }
+
+    /// 打开已安装的可选 Agent 驱动（本期连接对话框尚未暴露）。
+    pub fn create_agent(id: &str) -> Result<Box<dyn DatabaseProvider>, Error> {
+        let provider = crate::drivers::agent::AgentProvider::open(
+            id,
+            &crate::drivers::catalog::drivers_dir(),
+        )?;
+        Ok(Box::new(provider))
+    }
 }
 
 #[cfg(test)]

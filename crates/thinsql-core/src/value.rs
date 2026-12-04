@@ -2,11 +2,13 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// 单元格的统一表示。
 ///
 /// 定点数用字符串保存原始文本，避免 f64 精度损失（金额类字段很常见）。
 /// 时间不做归一化，保留数据库给出的原文 + 时区描述，避免往返丢精度。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Null,
     Bool(bool),
@@ -74,7 +76,8 @@ impl fmt::Display for Value {
 }
 
 /// 字符串转义风格：MySQL 默认把反斜杠当转义符，PostgreSQL 标准字符串不认。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EscapeStyle {
     /// SQL 标准：单引号翻倍即可，反斜杠是普通字符
     Standard,

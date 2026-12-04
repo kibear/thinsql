@@ -22,6 +22,7 @@ fn test_config() -> Option<(ConnectionConfig, String)> {
         eprintln!("跳过：未设置 THINSQL_TEST_MYSQL=1");
         return None;
     }
+    thinsql_core::ensure_rustls_crypto_provider();
     let mut cfg = ConnectionConfig::new("it", "integration", DriverKind::MySql);
     cfg.host = std::env::var("THINSQL_TEST_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     cfg.port = std::env::var("THINSQL_TEST_MYSQL_PORT")
