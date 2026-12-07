@@ -7,7 +7,7 @@ use gpui_kit::base::StyledExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::Disableable;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -22,6 +22,7 @@ use thinsql_core::{
 use thinsql_core::model::{ColumnSpec, DriverKind, FkOp, IndexMeta};
 
 use crate::i18n::{t, tr};
+use crate::panels::editor::{create_sql_viewer, set_editor_sql};
 use crate::state::{AppState, TabId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +160,11 @@ pub struct StructureView {
     tab: TabId,
     section: Section,
     table: Entity<TableState<StructureDelegate>>,
+    /// DDL 只读查看器（SQL 语法高亮）。
+    ddl_editor: Entity<EditorState>,
     loaded_rev: u64,
+    /// 已写入 ddl_editor 的文本，避免每帧 set_value。
+    ddl_synced: String,
     selected: Option<usize>,
     editing: bool,
     edit_row: Option<usize>,
@@ -260,7 +265,9 @@ impl StructureView {
             tab,
             section: Section::Columns,
             table,
+            ddl_editor: create_sql_viewer("", window, cx),
             loaded_rev: u64::MAX,
+            ddl_synced: String::new(),
             selected: None,
             editing: false,
             edit_row: None,
@@ -297,6 +304,20 @@ impl StructureView {
         };
         this.reset_index_fields(window, cx);
         this
+    }
+
+    fn sync_ddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ddl = self
+            .state
+            .read(cx)
+            .tab(self.tab)
+            .map(|tab| tab.structure_ddl.clone())
+            .unwrap_or_default();
+        if ddl == self.ddl_synced {
+            return;
+        }
+        self.ddl_synced = ddl.clone();
+        set_editor_sql(&self.ddl_editor, &ddl, window, cx);
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
@@ -1435,31 +1456,29 @@ impl StructureView {
     }
 
     fn render_ddl(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let ddl = self
-            .state
-            .read(cx)
-            .tab(self.tab)
-            .map(|tab| tab.structure_ddl.clone())
-            .unwrap_or_default();
-        let mut body = div().v_flex().flex_1().min_h_0().overflow_hidden().p_3();
-        if ddl.is_empty() {
-            body = body.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(t("暂无 DDL")),
-            );
-        }
-        for line in ddl.lines() {
-            body = body.child(
-                div()
-                    .text_xs()
-                    .font_family(theme.mono_font_family.clone())
-                    .child(line.to_string()),
-            );
-        }
-        body
+        let empty = self.ddl_synced.trim().is_empty();
+        let muted = cx.theme().muted_foreground;
+        div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .when(empty, |el| {
+                el.p_3().child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t("暂无 DDL")),
+                )
+            })
+            .when(!empty, |el| {
+                el.child(
+                    Editor::new(&self.ddl_editor)
+                        .readonly(true)
+                        .bordered(false)
+                        .h(relative(1.)),
+                )
+            })
     }
 
     fn render_pending(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1557,6 +1576,7 @@ impl Render for StructureView {
         self.tick_edit(window, cx);
         self.apply_pending_select_sync(window, cx);
         self.sync(cx);
+        self.sync_ddl(window, cx);
         // 先拷贝主题 token，后续渲染函数还要可变借用 cx
         let (background, muted_foreground) = {
             let theme = cx.theme();

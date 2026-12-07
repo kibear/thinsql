@@ -26,7 +26,7 @@ use crate::actions::{
     self, CancelQuery, ExplainAnalyze, FormatSql, RunAllQueries, RunQuery, SaveQuery,
 };
 use crate::i18n::{t, tr};
-use crate::panels::editor::{create_editor, full_sql, sql_to_run};
+use crate::panels::editor::{create_editor, create_sql_viewer, full_sql, set_editor_sql, sql_to_run};
 use crate::panels::results::ResultsView;
 use crate::panels::save_query_dialog::open_save_query_dialog;
 use crate::panels::structure::StructureView;
@@ -41,6 +41,10 @@ struct TabView {
     results: Entity<ResultsView>,
     /// 结构编辑标签专用的面板，与编辑器/结果视图互斥
     structure: Option<Entity<StructureView>>,
+    /// 对象标签顶层 DDL 页的只读高亮查看器。
+    ddl_editor: Option<Entity<EditorState>>,
+    /// 已写入 ddl_editor 的文本，避免每帧 set_value。
+    ddl_synced: String,
     /// Ctrl+Enter 的订阅必须随标签一起释放，否则关掉的标签仍会响应回车。
     /// 仅查询标签存在（订阅挂在编辑器事件上）。
     _enter: Option<Subscription>,
@@ -96,6 +100,7 @@ impl WorkspacePanel {
             .is_some_and(|tab| tab.is_object_tab());
         let structure = is_object
             .then(|| cx.new(|cx| StructureView::new(state.clone(), id, window, cx)));
+        let ddl_editor = is_object.then(|| create_sql_viewer("", window, cx));
 
         // 对象标签整区专属面板；编辑器只在查询标签创建
         let (editor, enter) = if is_object {
@@ -123,6 +128,8 @@ impl WorkspacePanel {
                 editor,
                 results,
                 structure,
+                ddl_editor,
+                ddl_synced: String::new(),
                 _enter: enter,
             },
         );
@@ -149,6 +156,30 @@ impl WorkspacePanel {
             let state = self.state.clone();
             view.structure = Some(cx.new(|cx| StructureView::new(state, id, window, cx)));
         }
+        if view.ddl_editor.is_none() {
+            view.ddl_editor = Some(create_sql_viewer("", window, cx));
+            view.ddl_synced.clear();
+        }
+    }
+
+    fn sync_ddl_editor(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let ddl = self
+            .state
+            .read(cx)
+            .tab(id)
+            .map(|tab| tab.structure_ddl.clone())
+            .unwrap_or_default();
+        let Some(view) = self.views.get_mut(&id) else {
+            return;
+        };
+        let Some(editor) = view.ddl_editor.as_ref() else {
+            return;
+        };
+        if ddl == view.ddl_synced {
+            return;
+        }
+        view.ddl_synced = ddl.clone();
+        set_editor_sql(editor, &ddl, window, cx);
     }
 
     /// 状态层删除标签后（例如删除连接），把对应的 UI 实体一并释放。
@@ -1219,18 +1250,32 @@ impl WorkspacePanel {
                             .unwrap_or_else(|| div().into_any_element()),
                     )
                     .into_any_element(),
-                ObjectPane::Ddl => div()
-                    .flex_1()
-                    .min_h_0()
-                    .p_3()
-                    .font_family(".ZedMono")
-                    .text_sm()
-                    .child(if ddl_text.is_empty() {
-                        t("暂无 DDL").to_string()
-                    } else {
-                        ddl_text
-                    })
-                    .into_any_element(),
+                ObjectPane::Ddl => {
+                    let empty = ddl_text.trim().is_empty();
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .when(empty, |el| {
+                            el.p_3().child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_foreground)
+                                    .child(t("暂无 DDL")),
+                            )
+                        })
+                        .when(!empty, |el| {
+                            el.child(match view.ddl_editor.as_ref() {
+                                Some(editor) => Editor::new(editor)
+                                    .readonly(true)
+                                    .bordered(false)
+                                    .h(relative(1.))
+                                    .into_any_element(),
+                                None => div().into_any_element(),
+                            })
+                        })
+                        .into_any_element()
+                }
             };
 
             return div()
@@ -1459,12 +1504,16 @@ impl WorkspacePanel {
 }
 
 impl Render for WorkspacePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let strip = self.render_tab_strip(cx).into_any_element();
         let active = self.state.read(cx).active_tab_id();
         let accept_sql_drop = active
             .and_then(|id| self.state.read(cx).tab(id))
             .is_none_or(|tab| !tab.is_object_tab());
+        if let Some(id) = active {
+            self.ensure_object_structure(id, window, cx);
+            self.sync_ddl_editor(id, window, cx);
+        }
         let body = match active.and_then(|id| self.views.get(&id).map(|view| (id, view))) {
             Some((id, view)) => self.render_tab_body(id, view, cx).into_any_element(),
             None => self.render_empty(cx).into_any_element(),

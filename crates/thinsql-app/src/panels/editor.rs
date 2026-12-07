@@ -33,6 +33,19 @@ pub fn create_editor<T>(
     })
 }
 
+/// 只读 SQL 查看器：DDL 等展示场景，带语法高亮、可复制，无补全。
+pub fn create_sql_viewer<T>(
+    sql: &str,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> Entity<EditorState> {
+    cx.new(|cx| {
+        EditorState::new(window, cx)
+            .language("sql")
+            .default_value(sql)
+    })
+}
+
 /// 执行用的 SQL：选区优先，没有选区就是全文。
 pub fn sql_to_run(editor: &Entity<EditorState>, app: &App) -> String {
     let state = editor.read(app);
