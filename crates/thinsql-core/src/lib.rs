@@ -29,8 +29,9 @@ pub use drivers::catalog::{
     BUILTIN_MYSQL_VERSION, BUILTIN_ORACLE_VERSION, BUILTIN_POSTGRES_VERSION,
 };
 pub use drivers::{
-    common_charsets, common_collations, common_column_types, default_column_type,
-    default_length_for_type, navigator_object_kinds, type_allows_auto_increment, type_uses_charset,
+    common_charsets, common_collations, common_column_types, create_table_template,
+    default_column_type, default_length_for_type, drop_table_sql, navigator_object_kinds,
+    object_definition_query, truncate_table_sql, type_allows_auto_increment, type_uses_charset,
     type_uses_length,
 };
 pub use drivers::agent::{
@@ -43,9 +44,10 @@ pub use history::{History, HistoryEntry};
 pub use saved_queries::{SavedQueries, SavedQuery, new_saved_query_id};
 pub use sql_format::format_sql;
 pub use model::{
-    ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, ForeignKeyMeta,
-    IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page, QueryResult, ResultColumn, RowChange,
-    SchemaMeta, SslMode, StructureChange, TableKind, TableMeta, TableRef, table_preview_sql,
+    ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, FkOp,
+    ForeignKeyMeta, IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page, QueryResult, ResultColumn,
+    RowChange, SchemaMeta, SslMode, StructureChange, TableKind, TableMeta, TableRef,
+    table_order_clause, table_preview_sql,
 };
 pub use provider::{Capabilities, DatabaseProvider, EscapeStyle, Registry};
 pub use value::Value;

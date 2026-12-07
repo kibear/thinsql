@@ -61,6 +61,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            thinsql_app::actions::init(cx);
             theme::apply(&settings, cx);
 
             gpui_kit::open_window(window_options(), cx, |window, cx| {

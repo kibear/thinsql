@@ -16,9 +16,9 @@ use oracledb::{
 
 use crate::error::{Error, ErrorKind, ServerError};
 use crate::model::{
-    ApplyOutcome, ColumnMeta, ConnectionConfig, DriverKind, ForeignKeyMeta, IndexMeta, ObjectKind,
-    ObjectMeta, Page, QueryResult, ResultColumn, RowChange, SchemaMeta, TableKind, TableMeta,
-    TableRef,
+    ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, ForeignKeyMeta,
+    IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page, QueryResult, ResultColumn, RowChange,
+    SchemaMeta, StructureChange, TableKind, TableMeta, TableRef,
 };
 use crate::provider::{self, CancelToken, Capabilities, DatabaseProvider, EscapeStyle};
 use crate::value::Value;
@@ -857,6 +857,189 @@ impl DatabaseProvider for OracleProvider {
             },
         }
     }
+
+    fn generate_alter(
+        &mut self,
+        table: &TableRef,
+        change: &StructureChange,
+    ) -> Result<Vec<String>, Error> {
+        Ok(build_oracle_alter(table, change))
+    }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn oracle_default_sql(value: &str) -> String {
+    let trimmed = value.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+        || upper == "NULL"
+        || upper == "SYSDATE"
+        || upper == "CURRENT_TIMESTAMP"
+        || trimmed.parse::<i64>().is_ok()
+        || trimmed.parse::<f64>().is_ok()
+    {
+        trimmed.to_string()
+    } else {
+        crate::value::sql_literal(&Value::Text(trimmed.to_string()), EscapeStyle::Standard)
+    }
+}
+
+fn oracle_column_definition(column: &ColumnSpec) -> String {
+    let mut parts = vec![quote_ident(&column.name), column.type_sql()];
+    if !column.nullable {
+        parts.push("NOT NULL".into());
+    }
+    if let Some(default) = &column.default {
+        parts.push(format!("DEFAULT {}", oracle_default_sql(default)));
+    }
+    parts.join(" ")
+}
+
+/// Oracle ALTER：删外键 → 删索引 → 列变更 → 建索引 → 建外键。
+pub fn build_oracle_alter(table: &TableRef, change: &StructureChange) -> Vec<String> {
+    if change.is_empty() {
+        return Vec::new();
+    }
+    let target = Capabilities {
+        escape: EscapeStyle::Standard,
+        identifier_quote: '"',
+        supports_multi_statement: true,
+        supports_transactions: true,
+        has_schema_layer: true,
+        object_kinds: &[],
+    }
+    .quote_table(table);
+    let mut sqls = Vec::new();
+
+    for op in &change.fk_ops {
+        if let crate::model::FkOp::Drop { name } = op {
+            sqls.push(format!(
+                "ALTER TABLE {target} DROP CONSTRAINT {}",
+                quote_ident(name)
+            ));
+        }
+    }
+
+    for op in &change.index_ops {
+        if let IndexOp::Drop { name } = op {
+            sqls.push(format!("DROP INDEX {}", quote_ident(name)));
+        }
+    }
+
+    for op in &change.column_ops {
+        match op {
+            ColumnOp::Drop { name } => {
+                sqls.push(format!(
+                    "ALTER TABLE {target} DROP COLUMN {}",
+                    quote_ident(name)
+                ));
+            }
+            ColumnOp::Add { column } => {
+                sqls.push(format!(
+                    "ALTER TABLE {target} ADD {}",
+                    oracle_column_definition(column)
+                ));
+                if column.primary_key {
+                    sqls.push(format!(
+                        "ALTER TABLE {target} ADD PRIMARY KEY ({})",
+                        quote_ident(&column.name)
+                    ));
+                }
+            }
+            ColumnOp::Alter {
+                old_name,
+                old_primary_key,
+                column,
+            } => {
+                if old_name != &column.name {
+                    sqls.push(format!(
+                        "ALTER TABLE {target} RENAME COLUMN {} TO {}",
+                        quote_ident(old_name),
+                        quote_ident(&column.name)
+                    ));
+                }
+                sqls.push(format!(
+                    "ALTER TABLE {target} MODIFY {}",
+                    oracle_column_definition(column)
+                ));
+                if column.primary_key && !*old_primary_key {
+                    sqls.push(format!(
+                        "ALTER TABLE {target} ADD PRIMARY KEY ({})",
+                        quote_ident(&column.name)
+                    ));
+                }
+            }
+        }
+    }
+
+    for op in &change.index_ops {
+        if let IndexOp::Create {
+            name,
+            columns,
+            unique,
+        } = op
+        {
+            let cols = columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let unique = if *unique { "UNIQUE " } else { "" };
+            let idx_name = if name.trim().is_empty() {
+                format!(
+                    "{}_{}_idx",
+                    table.name,
+                    columns.first().map(String::as_str).unwrap_or("col")
+                )
+            } else {
+                name.clone()
+            };
+            sqls.push(format!(
+                "CREATE {unique}INDEX {} ON {target} ({cols})",
+                quote_ident(&idx_name)
+            ));
+        }
+    }
+
+    for op in &change.fk_ops {
+        if let crate::model::FkOp::Create {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+        } = op
+        {
+            let cols = columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let refs = ref_columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let constraint = if name.trim().is_empty() {
+                format!(
+                    "{}_{}_fk",
+                    table.name,
+                    columns.first().map(String::as_str).unwrap_or("col")
+                )
+            } else {
+                name.clone()
+            };
+            sqls.push(format!(
+                "ALTER TABLE {target} ADD CONSTRAINT {} FOREIGN KEY ({cols}) REFERENCES {} ({refs})",
+                quote_ident(&constraint),
+                quote_ident(ref_table)
+            ));
+        }
+    }
+
+    sqls
 }
 
 #[cfg(test)]

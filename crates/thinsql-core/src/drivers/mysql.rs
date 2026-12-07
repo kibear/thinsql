@@ -765,6 +765,15 @@ pub fn build_mysql_alter(table: &TableRef, change: &StructureChange) -> Vec<Stri
     .quote_table(table);
     let mut sqls = Vec::new();
 
+    for op in &change.fk_ops {
+        if let crate::model::FkOp::Drop { name } = op {
+            sqls.push(format!(
+                "ALTER TABLE {target} DROP FOREIGN KEY {}",
+                quote_ident(name)
+            ));
+        }
+    }
+
     for op in &change.index_ops {
         if let IndexOp::Drop { name } = op {
             sqls.push(format!(
@@ -846,6 +855,36 @@ pub fn build_mysql_alter(table: &TableRef, change: &StructureChange) -> Vec<Stri
         }
     }
 
+    for op in &change.fk_ops {
+        if let crate::model::FkOp::Create {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+        } = op
+        {
+            let cols = columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let refs = ref_columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let constraint = if name.trim().is_empty() {
+                String::new()
+            } else {
+                format!("CONSTRAINT {} ", quote_ident(name))
+            };
+            sqls.push(format!(
+                "ALTER TABLE {target} ADD {constraint}FOREIGN KEY ({cols}) REFERENCES {} ({refs})",
+                quote_ident(ref_table)
+            ));
+        }
+    }
+
     sqls
 }
 
@@ -887,6 +926,7 @@ mod alter_tests {
         let change = StructureChange {
             column_ops: vec![ColumnOp::Add { column }],
             index_ops: vec![],
+            fk_ops: vec![],
         };
         assert_eq!(
             alter(&change),
@@ -905,6 +945,7 @@ mod alter_tests {
         let change = StructureChange {
             column_ops: vec![ColumnOp::Add { column }],
             index_ops: vec![],
+            fk_ops: vec![],
         };
         assert_eq!(
             alter(&change)[0],
@@ -926,6 +967,7 @@ mod alter_tests {
                 },
             ],
             index_ops: vec![],
+            fk_ops: vec![],
         };
         assert_eq!(
             alter(&change),
@@ -956,6 +998,7 @@ mod alter_tests {
                 },
             ],
             index_ops: vec![],
+            fk_ops: vec![],
         };
         let sqls = alter(&change);
         assert!(sqls.iter().any(|s| s == "ALTER TABLE `db`.`users` DROP PRIMARY KEY"));
@@ -978,6 +1021,7 @@ mod alter_tests {
                     unique: true,
                 },
             ],
+            fk_ops: vec![],
         };
         let sqls = alter(&change);
         assert_eq!(sqls.len(), 3);
@@ -1005,6 +1049,7 @@ mod alter_tests {
                     unique: true,
                 },
             ],
+            fk_ops: vec![],
         };
         let sqls = alter(&change);
         assert_eq!(
@@ -1025,6 +1070,7 @@ mod alter_tests {
         let change = StructureChange {
             column_ops: vec![ColumnOp::Add { column }],
             index_ops: vec![],
+            fk_ops: vec![],
         };
         let sql = alter(&change)[0].clone();
         assert!(sql.contains("`we``ird`"), "实际: {sql}");

@@ -22,6 +22,9 @@ use gpui_kit::base::Disableable;
 use gpui_kit::*;
 use thinsql_core::model::TableRef;
 
+use crate::actions::{
+    self, CancelQuery, ExplainAnalyze, FormatSql, RunAllQueries, RunQuery, SaveQuery,
+};
 use crate::i18n::{t, tr};
 use crate::panels::editor::{create_editor, full_sql, sql_to_run};
 use crate::panels::results::ResultsView;
@@ -194,6 +197,34 @@ impl WorkspacePanel {
         self.focus_tab(id, window, cx);
     }
 
+    /// 打开带预填 SQL 的查询标签；`execute` 为 true 时立即执行。
+    pub fn open_prepared_sql_tab(
+        &mut self,
+        conn_id: String,
+        schema: Option<String>,
+        sql: String,
+        title: Option<String>,
+        execute: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql_for_view = sql.clone();
+        let id = self.state.update(cx, |state, cx| {
+            let id = if let Some(title) = title {
+                state.new_query_tab_on_titled(Some(conn_id), schema, sql.clone(), Some(title))
+            } else {
+                state.new_query_tab_on(Some(conn_id), schema, sql.clone())
+            };
+            if execute && !sql.trim().is_empty() {
+                state.execute(id, sql);
+            }
+            cx.notify();
+            id
+        });
+        self.ensure_view(id, &sql_for_view, window, cx);
+        self.focus_tab(id, window, cx);
+    }
+
     /// 点结构树里的表：开标签、填预览 SQL、立即执行。
     pub fn open_table_tab(
         &mut self,
@@ -215,6 +246,131 @@ impl WorkspacePanel {
             .unwrap_or_default();
         self.ensure_view(id, &sql, window, cx);
         self.focus_tab(id, window, cx);
+    }
+
+    /// 表数据标签：选 CSV → 生成 INSERT 预览标签（不自动执行）。
+    pub fn import_csv_for_table(
+        &mut self,
+        conn_id: String,
+        table: TableRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (read_only, driver, schema) = {
+            let state = self.state.read(cx);
+            let entry = state.entry(&conn_id);
+            (
+                entry.map(|e| e.cfg.read_only).unwrap_or(true),
+                entry
+                    .map(|e| e.cfg.kind)
+                    .unwrap_or(thinsql_core::model::DriverKind::MySql),
+                table
+                    .schema
+                    .clone()
+                    .or_else(|| entry.and_then(|e| e.cfg.database.clone())),
+            )
+        };
+        if read_only {
+            self.state.update(cx, |state, cx| {
+                state.status = t("当前连接是只读模式，请先关闭只读再编辑").into();
+                cx.notify();
+            });
+            return;
+        }
+        let path_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("选择 CSV 文件…").into()),
+        });
+        let state = self.state.clone();
+        let workspace = cx.entity().clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let path = match path_rx.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                Ok(Ok(None)) => None,
+                Ok(Err(err)) => {
+                    let _ = state.update(cx, |state, cx| {
+                        state.status =
+                            tr("选择文件失败：{error}", &[("error", &err.to_string())]);
+                        cx.notify();
+                    });
+                    None
+                }
+                Err(_) => None,
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) => {
+                    let _ = state.update(cx, |state, cx| {
+                        state.status =
+                            tr("读取 CSV 失败：{error}", &[("error", &err.to_string())]);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let (headers, rows) = match thinsql_core::export::parse_csv(&text) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = state.update(cx, |state, cx| {
+                        state.status = err;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let q = driver.identifier_quote();
+            let quote = |name: &str| format!("{q}{}{q}", name.replace(q, &format!("{q}{q}")));
+            let target = match &table.schema {
+                Some(s) => format!("{}.{}", quote(s), quote(&table.name)),
+                None => quote(&table.name),
+            };
+            let quoted_headers: Vec<String> = headers.iter().map(|h| quote(h.trim())).collect();
+            let escape = match driver {
+                thinsql_core::model::DriverKind::MySql => {
+                    thinsql_core::provider::EscapeStyle::Backslash
+                }
+                _ => thinsql_core::provider::EscapeStyle::Standard,
+            };
+            let sql = thinsql_core::export::csv_to_insert(
+                &target,
+                &quoted_headers,
+                &rows,
+                escape,
+                5_000,
+            );
+            if sql.trim().is_empty() {
+                let _ = state.update(cx, |state, cx| {
+                    state.status = t("CSV 为空或无法解析").into();
+                    cx.notify();
+                });
+                return;
+            }
+            let title = tr("CSV 导入：{name}", &[("name", &table.name)]);
+            let _ = handle.update(cx, |_, window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.open_prepared_sql_tab(
+                        conn_id.clone(),
+                        schema,
+                        sql,
+                        Some(title),
+                        false,
+                        window,
+                        cx,
+                    );
+                });
+            });
+            let _ = state.update(cx, |state, cx| {
+                state.status = t("已生成 CSV 导入 SQL（请审阅后执行）").into();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 历史 / 任意 SQL：开查询标签并填入正文。
@@ -594,6 +750,129 @@ impl WorkspacePanel {
         });
     }
 
+    fn active_query_tab(&self, cx: &App) -> Option<TabId> {
+        let id = self.state.read(cx).active_tab_id()?;
+        let tab = self.state.read(cx).tab(id)?;
+        if tab.is_object_tab() {
+            None
+        } else {
+            Some(id)
+        }
+    }
+
+    fn on_run_query(
+        &mut self,
+        _: &RunQuery,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.active_query_tab(cx) {
+            self.execute_tab(id, false, cx);
+        }
+    }
+
+    fn on_run_all(
+        &mut self,
+        _: &RunAllQueries,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.active_query_tab(cx) {
+            self.execute_tab(id, true, cx);
+        }
+    }
+
+    fn on_cancel_query(
+        &mut self,
+        _: &CancelQuery,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.state.read(cx).active_tab_id() {
+            self.cancel_tab(id, cx);
+        }
+    }
+
+    fn on_save_query(
+        &mut self,
+        _: &SaveQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_query_tab(cx) else {
+            return;
+        };
+        let (sql, force_new) = {
+            let view = self.views.get(&id);
+            let sql = view
+                .and_then(|v| v.editor.as_ref())
+                .map(|e| full_sql(e, cx))
+                .unwrap_or_default();
+            let linked = self
+                .state
+                .read(cx)
+                .tab(id)
+                .and_then(|t| t.saved_query_id.clone())
+                .is_some();
+            (sql, !linked)
+        };
+        open_save_query_dialog(self.state.clone(), id, sql, force_new, window, cx);
+    }
+
+    fn on_format_sql(
+        &mut self,
+        _: &FormatSql,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_query_tab(cx) else {
+            return;
+        };
+        let Some(editor) = self.views.get(&id).and_then(|v| v.editor.clone()) else {
+            return;
+        };
+        let raw = full_sql(&editor, cx);
+        let formatted = thinsql_core::format_sql(&raw);
+        crate::panels::editor::set_editor_sql(&editor, &formatted, window, cx);
+    }
+
+    fn on_explain_analyze(
+        &mut self,
+        _: &ExplainAnalyze,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_query_tab(cx) else {
+            return;
+        };
+        self.run_explain(id, true, cx);
+    }
+
+    fn run_explain(&mut self, id: TabId, analyze: bool, cx: &mut Context<Self>) {
+        let sql = self
+            .views
+            .get(&id)
+            .and_then(|v| v.editor.as_ref())
+            .map(|e| sql_to_run(e, cx))
+            .unwrap_or_default();
+        let driver_kind = self
+            .state
+            .read(cx)
+            .tab(id)
+            .and_then(|tab| tab.conn_id.as_deref())
+            .and_then(|cid| self.state.read(cx).entry(cid))
+            .map(|e| e.cfg.kind)
+            .unwrap_or(thinsql_core::model::DriverKind::MySql);
+        let explained = AppState::explain_sql(&sql, analyze, driver_kind);
+        if explained.is_empty() {
+            return;
+        }
+        self.state.update(cx, |s, cx| {
+            s.execute(id, explained);
+            cx.notify();
+        });
+    }
+
     fn render_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (border, danger, foreground, muted_foreground, muted, primary) = {
             let theme = cx.theme();
@@ -730,7 +1009,6 @@ impl WorkspacePanel {
             editor_layout,
             in_transaction,
             ddl_text,
-            driver_kind,
         ) = {
             let state = self.state.read(cx);
             let tab = state.tab(id);
@@ -760,7 +1038,6 @@ impl WorkspacePanel {
                 tab.map(|t| t.editor_layout).unwrap_or_default(),
                 conn.map(|c| c.in_transaction).unwrap_or(false),
                 tab.map(|t| t.structure_ddl.clone()).unwrap_or_default(),
-                conn.map(|c| c.cfg.kind).unwrap_or(thinsql_core::model::DriverKind::MySql),
             )
         };
 
@@ -1090,20 +1367,15 @@ impl WorkspacePanel {
                     .ghost()
                     .label("EXPLAIN")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let sql = this
-                            .views
-                            .get(&id)
-                            .and_then(|v| v.editor.as_ref())
-                            .map(|e| sql_to_run(e, cx))
-                            .unwrap_or_default();
-                        let explained = AppState::explain_sql(&sql, false, driver_kind);
-                        if explained.is_empty() {
-                            return;
-                        }
-                        this.state.update(cx, |s, cx| {
-                            s.execute(id, explained);
-                            cx.notify();
-                        });
+                        this.run_explain(id, false, cx);
+                    })),
+            )
+            .child(
+                Button::new(("explain-analyze", id))
+                    .ghost()
+                    .label(t("分析"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_explain(id, true, cx);
                     })),
             )
             .child(
@@ -1207,6 +1479,14 @@ impl Render for WorkspacePanel {
             .size_full()
             .bg(background)
             .text_color(foreground)
+            .key_context(actions::WORKSPACE_CONTEXT)
+            .track_focus(&cx.focus_handle())
+            .on_action(cx.listener(Self::on_run_query))
+            .on_action(cx.listener(Self::on_run_all))
+            .on_action(cx.listener(Self::on_cancel_query))
+            .on_action(cx.listener(Self::on_save_query))
+            .on_action(cx.listener(Self::on_format_sql))
+            .on_action(cx.listener(Self::on_explain_analyze))
             .child(strip)
             .child(
                 div()

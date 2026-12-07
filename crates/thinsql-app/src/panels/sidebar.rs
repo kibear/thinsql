@@ -5,13 +5,18 @@
 
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::Selectable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::tree::{Tree, TreeEvent, TreeItem, TreeState};
 use gpui_kit::*;
+use thinsql_core::{
+    create_table_template, drop_table_sql, object_definition_query, truncate_table_sql,
+};
 
 use crate::i18n::{t, tr};
 use crate::panels::connection_dialog::{open_connection_dialog, open_delete_connection_dialog};
@@ -381,8 +386,20 @@ impl SidebarPanel {
                     })
                     .context_menu(move |menu, _, _| {
                         let state = menu_state.clone();
+                        let rename_state = menu_state.clone();
                         let id = menu_id.clone();
-                        menu.item(PopupMenuItem::new(t("删除")).on_click(move |_, _, app| {
+                        let rename_id = menu_id.clone();
+                        menu.item(PopupMenuItem::new(t("重命名")).on_click(
+                            move |_, window, app| {
+                                crate::panels::save_query_dialog::open_rename_saved_query_dialog(
+                                    rename_state.clone(),
+                                    rename_id.clone(),
+                                    window,
+                                    app,
+                                );
+                            },
+                        ))
+                        .item(PopupMenuItem::new(t("删除")).on_click(move |_, _, app| {
                             let id = id.clone();
                             state.update(app, |s, cx| {
                                 s.delete_saved_query(&id);
@@ -648,6 +665,38 @@ fn build_context_menu(
                     });
                 }
             }));
+            let read_only = state
+                .read(cx)
+                .entry(&conn)
+                .map(|e| e.cfg.read_only)
+                .unwrap_or(true);
+            if !read_only {
+                menu = menu.item(PopupMenuItem::new(t("新建表…")).on_click({
+                    let workspace = workspace.clone();
+                    let state = state.clone();
+                    let conn = conn.clone();
+                    let schema = schema.clone();
+                    move |_, window, app| {
+                        let driver = state
+                            .read(app)
+                            .entry(&conn)
+                            .map(|e| e.cfg.kind)
+                            .unwrap_or(thinsql_core::model::DriverKind::MySql);
+                        let sql = create_table_template(driver, Some(&schema), "new_table");
+                        workspace.update(app, |ws, cx| {
+                            ws.open_prepared_sql_tab(
+                                conn.clone(),
+                                Some(schema.clone()),
+                                sql,
+                                Some(t("新建表").into()),
+                                false,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }));
+            }
             menu = menu.item(PopupMenuItem::new(t("导入 SQL…")).on_click({
                 let workspace = workspace.clone();
                 let conn = conn.clone();
@@ -672,7 +721,45 @@ fn build_context_menu(
             }));
             menu
         }
-        NodeRef::Kind { .. } => menu,
+        NodeRef::Kind {
+            conn,
+            schema,
+            kind,
+        } => {
+            let read_only = state
+                .read(cx)
+                .entry(&conn)
+                .map(|e| e.cfg.read_only)
+                .unwrap_or(true);
+            if !read_only && kind == thinsql_core::model::ObjectKind::Table {
+                menu = menu.item(PopupMenuItem::new(t("新建表…")).on_click({
+                    let workspace = workspace.clone();
+                    let state = state.clone();
+                    let conn = conn.clone();
+                    let schema = schema.clone();
+                    move |_, window, app| {
+                        let driver = state
+                            .read(app)
+                            .entry(&conn)
+                            .map(|e| e.cfg.kind)
+                            .unwrap_or(thinsql_core::model::DriverKind::MySql);
+                        let sql = create_table_template(driver, Some(&schema), "new_table");
+                        workspace.update(app, |ws, cx| {
+                            ws.open_prepared_sql_tab(
+                                conn.clone(),
+                                Some(schema.clone()),
+                                sql,
+                                Some(t("新建表").into()),
+                                false,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }));
+            }
+            menu
+        }
         NodeRef::Object {
             conn,
             schema,
@@ -680,10 +767,17 @@ fn build_context_menu(
             name,
         } => {
             let display = name.clone();
+            let qualified = format!("{schema}.{name}");
             menu = menu.item(PopupMenuItem::new(t("复制名称")).on_click({
                 let display = display.clone();
                 move |_, _, app| {
                     app.write_to_clipboard(ClipboardItem::new_string(display.clone()));
+                }
+            }));
+            menu = menu.item(PopupMenuItem::new(t("复制限定名")).on_click({
+                let qualified = qualified.clone();
+                move |_, _, app| {
+                    app.write_to_clipboard(ClipboardItem::new_string(qualified.clone()));
                 }
             }));
             if kind.is_relation() {
@@ -713,6 +807,64 @@ fn build_context_menu(
                             });
                         }
                     }));
+                    let read_only = state
+                        .read(cx)
+                        .entry(&conn)
+                        .map(|e| e.cfg.read_only)
+                        .unwrap_or(true);
+                    if !read_only {
+                        menu = menu.item(PopupMenuItem::new(t("导入 CSV…")).on_click({
+                            let workspace = workspace.clone();
+                            let conn = conn.clone();
+                            let table = table.clone();
+                            move |_, window, app| {
+                                let conn = conn.clone();
+                                let table = table.clone();
+                                workspace.update(app, |ws, cx| {
+                                    ws.import_csv_for_table(conn, table, window, cx);
+                                });
+                            }
+                        }));
+                        menu = menu.item(PopupMenuItem::separator());
+                        menu = menu.item(PopupMenuItem::new(t("清空表…")).on_click({
+                            let state = state.clone();
+                            let workspace = workspace.clone();
+                            let conn = conn.clone();
+                            let schema = schema.clone();
+                            let table = table.clone();
+                            move |_, window, app| {
+                                open_confirm_table_sql(
+                                    state.clone(),
+                                    workspace.clone(),
+                                    conn.clone(),
+                                    schema.clone(),
+                                    table.clone(),
+                                    TableSqlAction::Truncate,
+                                    window,
+                                    app,
+                                );
+                            }
+                        }));
+                        menu = menu.item(PopupMenuItem::new(t("删除表…")).on_click({
+                            let state = state.clone();
+                            let workspace = workspace.clone();
+                            let conn = conn.clone();
+                            let schema = schema.clone();
+                            let table = table.clone();
+                            move |_, window, app| {
+                                open_confirm_table_sql(
+                                    state.clone(),
+                                    workspace.clone(),
+                                    conn.clone(),
+                                    schema.clone(),
+                                    table.clone(),
+                                    TableSqlAction::Drop,
+                                    window,
+                                    app,
+                                );
+                            }
+                        }));
+                    }
                 }
                 let favorited = state
                     .read(cx)
@@ -738,8 +890,127 @@ fn build_context_menu(
                         }
                     }),
                 );
+            } else if matches!(
+                kind,
+                thinsql_core::model::ObjectKind::View
+                    | thinsql_core::model::ObjectKind::MaterializedView
+                    | thinsql_core::model::ObjectKind::Procedure
+                    | thinsql_core::model::ObjectKind::Function
+            ) {
+                menu = menu.item(PopupMenuItem::new(t("查看定义")).on_click({
+                    let state = state.clone();
+                    let workspace = workspace.clone();
+                    let conn = conn.clone();
+                    let schema = schema.clone();
+                    let kind = kind;
+                    let name = name.clone();
+                    move |_, window, app| {
+                        let driver = state
+                            .read(app)
+                            .entry(&conn)
+                            .map(|e| e.cfg.kind)
+                            .unwrap_or(thinsql_core::model::DriverKind::MySql);
+                        let Some(sql) =
+                            object_definition_query(driver, Some(&schema), kind, &name)
+                        else {
+                            state.update(app, |state, cx| {
+                                state.status = t("当前驱动不支持读取该对象定义").into();
+                                cx.notify();
+                            });
+                            return;
+                        };
+                        workspace.update(app, |ws, cx| {
+                            ws.open_prepared_sql_tab(
+                                conn.clone(),
+                                Some(schema.clone()),
+                                sql,
+                                Some(tr("定义：{name}", &[("name", &name)])),
+                                true,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }));
             }
             menu
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum TableSqlAction {
+    Drop,
+    Truncate,
+}
+
+fn open_confirm_table_sql(
+    state: Entity<AppState>,
+    workspace: Entity<WorkspacePanel>,
+    conn: String,
+    schema: String,
+    table: thinsql_core::model::TableRef,
+    action: TableSqlAction,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let name = table.to_string();
+    let (title, ok) = match action {
+        TableSqlAction::Drop => (
+            tr("确认删除表 {name}？此操作不可恢复。", &[("name", &name)]),
+            t("删除表…"),
+        ),
+        TableSqlAction::Truncate => (
+            tr("确认清空表 {name}？此操作不可恢复。", &[("name", &name)]),
+            t("清空表…"),
+        ),
+    };
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let state = state.clone();
+        let workspace = workspace.clone();
+        let conn = conn.clone();
+        let schema = schema.clone();
+        let table = table.clone();
+        alert
+            .title(title.clone())
+            .confirm()
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(ok)
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text(t("取消")),
+            )
+            .on_ok({
+                let name = name.clone();
+                move |_, window, app| {
+                    let driver = state
+                        .read(app)
+                        .entry(&conn)
+                        .map(|e| e.cfg.kind)
+                        .unwrap_or(thinsql_core::model::DriverKind::MySql);
+                    let sql = match action {
+                        TableSqlAction::Drop => drop_table_sql(driver, &table),
+                        TableSqlAction::Truncate => truncate_table_sql(driver, &table),
+                    };
+                    let conn_id = conn.clone();
+                    let title = name.clone();
+                    workspace.update(app, |ws, cx| {
+                        ws.open_prepared_sql_tab(
+                            conn_id.clone(),
+                            Some(schema.clone()),
+                            sql,
+                            Some(title),
+                            true,
+                            window,
+                            cx,
+                        );
+                    });
+                    state.update(app, |state, cx| {
+                        state.refresh_connection(&conn_id);
+                        cx.notify();
+                    });
+                    true
+                }
+            })
+    });
 }

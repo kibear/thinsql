@@ -19,9 +19,9 @@ use thinsql_core::edit::{build_sqls, build_structure_sql};
 use thinsql_core::export;
 use thinsql_core::history::{History, HistoryEntry, now_ms};
 use thinsql_core::model::{
-    ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, ForeignKeyMeta, IndexMeta,
+    ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, FkOp, ForeignKeyMeta, IndexMeta,
     IndexOp, ObjectKind, ObjectMeta, Page, QueryResult, RowChange, StructureChange, TableMeta,
-    TableRef, table_preview_sql,
+    TableRef, table_order_clause, table_preview_sql,
 };
 use thinsql_core::favorites::Favorites;
 use thinsql_core::saved_queries::{SavedQueries, SavedQuery, new_saved_query_id};
@@ -169,6 +169,25 @@ impl ExportFormat {
     }
 }
 
+fn export_dir(settings: &thinsql_core::config::AppSettings) -> std::path::PathBuf {
+    let configured = settings.last_export_dir.trim();
+    if !configured.is_empty() {
+        let path = std::path::PathBuf::from(configured);
+        if path.is_dir() {
+            return path;
+        }
+    }
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn remember_export_dir(settings: &mut thinsql_core::config::AppSettings, path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        settings.last_export_dir = parent.display().to_string();
+    }
+}
+
 fn export_suggested_name(stem: &str, ext: &str) -> String {
     let mut base: String = stem
         .chars()
@@ -305,6 +324,8 @@ pub struct QueryTab {
     pub current_pk: Vec<String>,
     /// 表数据筛选片段（不含 WHERE）；空表示不筛
     pub data_filter: String,
+    /// 表数据排序：列名 + 是否升序；None 表示不排序
+    pub data_order: Option<(String, bool)>,
     pub statements: Vec<StatementLog>,
     /// 「执行所有」为 true，结果区显示语句摘要
     pub summary_mode: bool,
@@ -344,6 +365,7 @@ impl QueryTab {
             pending_changes: Vec::new(),
             current_pk: Vec::new(),
             data_filter: String::new(),
+            data_order: None,
             statements: Vec::new(),
             summary_mode: false,
             queue: VecDeque::new(),
@@ -707,7 +729,7 @@ impl AppState {
         self.new_query_tab_on_titled(conn_id, schema, initial_sql, None)
     }
 
-    fn new_query_tab_on_titled(
+    pub fn new_query_tab_on_titled(
         &mut self,
         conn_id: Option<String>,
         schema: Option<String>,
@@ -904,7 +926,7 @@ impl AppState {
                     if matches!(entry.status, ConnStatus::Connected) && entry.session.is_some() {
                         let kind = entry.cfg.kind;
                         let page = self.first_page();
-                        let sql = table_preview_sql(kind, &table, page, None);
+                        let sql = table_preview_sql(kind, &table, page, None, None);
                         self.send_query(
                             id,
                             QueryRequest {
@@ -931,7 +953,7 @@ impl AppState {
         let connected = matches!(entry.status, ConnStatus::Connected) && entry.session.is_some();
 
         let page = self.first_page();
-        let sql = table_preview_sql(kind, &table, page, None);
+        let sql = table_preview_sql(kind, &table, page, None, None);
         let title = table_tab_title(&table);
         let req = QueryRequest {
             sql: sql.clone(),
@@ -1311,6 +1333,51 @@ impl AppState {
             unique,
         });
         tab.structure_rev += 1;
+    }
+
+    pub fn structure_add_fk(
+        &mut self,
+        tab_id: TabId,
+        name: String,
+        columns: Vec<String>,
+        ref_table: String,
+        ref_columns: Vec<String>,
+    ) {
+        if self.is_structure_read_only(tab_id)
+            || columns.is_empty()
+            || ref_table.trim().is_empty()
+            || ref_columns.is_empty()
+        {
+            return;
+        }
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.structure_changes.fk_ops.push(FkOp::Create {
+                name,
+                columns,
+                ref_table,
+                ref_columns,
+            });
+            tab.structure_rev += 1;
+        }
+    }
+
+    pub fn structure_remove_fk(&mut self, tab_id: TabId, name: &str) {
+        if self.is_structure_read_only(tab_id) {
+            return;
+        }
+        if let Some(tab) = self.tab_mut(tab_id) {
+            let pending = tab.structure_changes.fk_ops.iter().position(|op| {
+                matches!(op, FkOp::Create { name: n, .. } if n == name)
+            });
+            if let Some(ix) = pending {
+                tab.structure_changes.fk_ops.remove(ix);
+            } else {
+                tab.structure_changes
+                    .fk_ops
+                    .push(FkOp::Drop { name: name.to_string() });
+            }
+            tab.structure_rev += 1;
+        }
     }
 
     pub fn structure_discard(&mut self, tab_id: TabId) {
@@ -1901,7 +1968,7 @@ impl AppState {
         }
 
         if tab.current_pk.is_empty() {
-            return Err(t("该表没有主键，无法安全定位要修改的行").into());
+            return Err(t("无主键，结果只读；无法编辑或删除行").into());
         }
         let row_values = result.rows.get(row).ok_or_else(|| t("行不存在").to_string())?;
         let key = thinsql_core::edit::locate_key(&tab.current_pk, &result.columns, row_values)?;
@@ -1982,7 +2049,7 @@ impl AppState {
             return Err(t("当前连接是只读模式，请先关闭只读再编辑").into());
         }
         if tab.current_pk.is_empty() {
-            return Err(t("该表没有主键，无法安全定位要修改的行").into());
+            return Err(t("无主键，结果只读；无法编辑或删除行").into());
         }
         let result = tab
             .result
@@ -2165,6 +2232,7 @@ impl AppState {
         tab.pending_changes.clear();
         // 保留 current_pk / last_query.table，转查询后仍可对原结果编辑删除
         tab.data_filter.clear();
+        tab.data_order = None;
         tab.initial_sql = sql.clone();
         tab.title = title;
         tab.status = t("已转为查询标签").into();
@@ -2260,9 +2328,15 @@ impl AppState {
         let Some(entry) = self.saved_queries.find_mut(id) else {
             return Err(t("保存的查询不存在").into());
         };
-        entry.name = name;
+        entry.name = name.clone();
         entry.updated_at_ms = now_ms();
         self.saved_queries.save_async();
+        for tab in &mut self.tabs {
+            if tab.saved_query_id.as_deref() == Some(id) {
+                tab.title = name.clone();
+            }
+        }
+        self.status = t("查询已重命名").into();
         Ok(())
     }
 
@@ -2339,19 +2413,46 @@ impl AppState {
         id
     }
 
+    fn table_preview_parts(
+        &self,
+        tab_id: TabId,
+    ) -> Option<(DriverKind, TableRef, String, Option<(String, bool)>)> {
+        let tab = self.tab(tab_id)?;
+        let table = tab.table.clone()?;
+        let conn_id = tab.conn_id.as_deref()?;
+        let kind = self.entry(conn_id)?.cfg.kind;
+        Some((kind, table, tab.data_filter.clone(), tab.data_order.clone()))
+    }
+
+    fn build_table_preview_sql(
+        kind: DriverKind,
+        table: &TableRef,
+        page: Page,
+        filter: &str,
+        order: Option<&(String, bool)>,
+    ) -> String {
+        let filter = filter.trim();
+        let order_sql = order.map(|(col, asc)| table_order_clause(kind, col, *asc));
+        table_preview_sql(
+            kind,
+            table,
+            page,
+            if filter.is_empty() {
+                None
+            } else {
+                Some(filter)
+            },
+            order_sql.as_deref(),
+        )
+    }
+
     /// 刷新表数据：有未提交改动时拒绝，避免静默丢改。
     pub fn refresh_table_data(&mut self, tab_id: TabId) {
-        let (pending, is_table, table, filter, conn_id) = {
+        let (pending, is_table) = {
             let Some(tab) = self.tab(tab_id) else {
                 return;
             };
-            (
-                !tab.pending_changes.is_empty(),
-                tab.is_table_tab(),
-                tab.table.clone(),
-                tab.data_filter.clone(),
-                tab.conn_id.clone(),
-            )
+            (!tab.pending_changes.is_empty(), tab.is_table_tab())
         };
         if !is_table {
             self.set_tab_status(tab_id, t("只有表数据标签可以刷新").into());
@@ -2361,29 +2462,12 @@ impl AppState {
             self.set_tab_status(tab_id, t("请先提交或回滚改动后再刷新").into());
             return;
         }
-        let Some(table) = table else {
-            return;
-        };
-        let Some(conn_id) = conn_id else {
+        let Some((kind, table, filter, order)) = self.table_preview_parts(tab_id) else {
             self.set_tab_status(tab_id, t("请先连接一个数据库").into());
             return;
         };
-        let Some(kind) = self.entry(&conn_id).map(|entry| entry.cfg.kind) else {
-            self.set_tab_status(tab_id, t("连接不存在").into());
-            return;
-        };
         let page = self.first_page();
-        let filter = filter.trim();
-        let sql = table_preview_sql(
-            kind,
-            &table,
-            page,
-            if filter.is_empty() {
-                None
-            } else {
-                Some(filter)
-            },
-        );
+        let sql = Self::build_table_preview_sql(kind, &table, page, &filter, order.as_ref());
         self.send_query(
             tab_id,
             QueryRequest {
@@ -2411,6 +2495,25 @@ impl AppState {
                 return;
             }
             tab.data_filter = filter;
+        }
+        self.refresh_table_data(tab_id);
+    }
+
+    /// 设置或清除表数据排序并从第一页重查。
+    pub fn apply_table_sort(&mut self, tab_id: TabId, order: Option<(String, bool)>) {
+        let pending = self
+            .tab(tab_id)
+            .is_some_and(|tab| !tab.pending_changes.is_empty());
+        if pending {
+            self.set_tab_status(tab_id, t("请先提交或回滚改动后再排序").into());
+            return;
+        }
+        if let Some(tab) = self.tab_mut(tab_id) {
+            if !tab.is_table_tab() {
+                tab.status = t("只有表数据标签可以排序").into();
+                return;
+            }
+            tab.data_order = order;
         }
         self.refresh_table_data(tab_id);
     }
@@ -2524,9 +2627,7 @@ impl AppState {
             .map(|t| t.title.as_str())
             .unwrap_or("query");
         let suggested = export_suggested_name(stem, "sql");
-        let dir = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let dir = export_dir(&self.config.settings);
         let path_rx = cx.prompt_for_new_path(&dir, Some(&suggested));
 
         cx.spawn(async move |this, cx| {
@@ -2556,15 +2657,15 @@ impl AppState {
                 .await;
 
             let _ = this.update(cx, |state, cx| {
-                state.set_tab_status(
-                    tab_id,
-                    match write_outcome {
-                        Ok(path) => {
-                            tr("已导出：{path}", &[("path", &path.display().to_string())])
-                        }
-                        Err(err) => tr("导出失败：{error}", &[("error", &err)]),
-                    },
-                );
+                let message = match write_outcome {
+                    Ok(path) => {
+                        remember_export_dir(&mut state.config.settings, &path);
+                        state.config.save_async();
+                        tr("已导出：{path}", &[("path", &path.display().to_string())])
+                    }
+                    Err(err) => tr("导出失败：{error}", &[("error", &err)]),
+                };
+                state.set_tab_status(tab_id, message);
                 cx.notify();
             });
         })
@@ -2613,9 +2714,7 @@ impl AppState {
         };
 
         let suggested = export_suggested_name(stem, format.extension());
-        let dir = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let dir = export_dir(&self.config.settings);
         let path_rx = cx.prompt_for_new_path(&dir, Some(&suggested));
 
         cx.spawn(async move |this, cx| {
@@ -2675,15 +2774,15 @@ impl AppState {
 
             let outcome = export_task.await;
             let _ = this.update(cx, |state, cx| {
-                state.set_tab_status(
-                    tab_id,
-                    match outcome {
-                        Ok(path) => {
-                            tr("已导出：{path}", &[("path", &path.display().to_string())])
-                        }
-                        Err(err) => tr("导出失败：{error}", &[("error", &err)]),
-                    },
-                );
+                let message = match outcome {
+                    Ok(path) => {
+                        remember_export_dir(&mut state.config.settings, &path);
+                        state.config.save_async();
+                        tr("已导出：{path}", &[("path", &path.display().to_string())])
+                    }
+                    Err(err) => tr("导出失败：{error}", &[("error", &err)]),
+                };
+                state.set_tab_status(tab_id, message);
                 cx.notify();
             });
         })
@@ -3069,22 +3168,19 @@ impl AppState {
                         (
                             t.table.clone(),
                             t.data_filter.clone(),
+                            t.data_order.clone(),
                             t.last_query.clone(),
                         )
                     });
-                    if let Some((table_opt, filter, last_query)) = refresh {
+                    if let Some((table_opt, filter, order, last_query)) = refresh {
                         if let Some(table) = table_opt {
                             let page = self.first_page();
-                            let filter = filter.trim();
-                            let sql = table_preview_sql(
+                            let sql = Self::build_table_preview_sql(
                                 self.conns[ix].cfg.kind,
                                 &table,
                                 page,
-                                if filter.is_empty() {
-                                    None
-                                } else {
-                                    Some(filter)
-                                },
+                                &filter,
+                                order.as_ref(),
                             );
                             self.send_query(
                                 tab_id,

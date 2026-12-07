@@ -13,12 +13,13 @@ use gpui_kit::component::IndexPath;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use thinsql_core::{
     common_charsets, common_collations, common_column_types, default_column_type,
     default_length_for_type, type_allows_auto_increment, type_uses_charset, type_uses_length,
 };
-use thinsql_core::model::{ColumnSpec, DriverKind, IndexMeta};
+use thinsql_core::model::{ColumnSpec, DriverKind, FkOp, IndexMeta};
 
 use crate::i18n::{t, tr};
 use crate::state::{AppState, TabId};
@@ -28,6 +29,7 @@ enum Section {
     Ddl,
     Columns,
     Indexes,
+    ForeignKeys,
 }
 
 impl Section {
@@ -36,6 +38,7 @@ impl Section {
             Self::Ddl => "DDL",
             Self::Columns => "Columns",
             Self::Indexes => "Indexes",
+            Self::ForeignKeys => "外键",
         }
     }
 }
@@ -184,6 +187,11 @@ pub struct StructureView {
     /// None = 新建；Some(name) = 打开已有/未提交索引（真实名，可为空串）
     index_open_name: Option<String>,
     selected_index: Option<usize>,
+    show_fk_form: bool,
+    fk_name: Entity<InputState>,
+    fk_columns: Entity<InputState>,
+    fk_ref_table: Entity<InputState>,
+    fk_ref_columns: Entity<InputState>,
     show_preview: bool,
     _subs: Vec<Subscription>,
 }
@@ -275,6 +283,12 @@ impl StructureView {
             next_index_field_id: 0,
             index_column_options: Vec::new(),
             index_unique: false,
+            show_fk_form: false,
+            fk_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("外键名"))),
+            fk_columns: cx.new(|cx| InputState::new(window, cx).placeholder(t("本表列，逗号分隔"))),
+            fk_ref_table: cx.new(|cx| InputState::new(window, cx).placeholder(t("目标表"))),
+            fk_ref_columns: cx
+                .new(|cx| InputState::new(window, cx).placeholder(t("目标列，逗号分隔"))),
             show_index_form: false,
             index_open_name: None,
             selected_index: None,
@@ -732,7 +746,12 @@ impl StructureView {
     fn section_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let mut bar = div().h_flex().items_center().gap_1().px_2().py_1();
-        for section in [Section::Ddl, Section::Columns, Section::Indexes] {
+        for section in [
+            Section::Ddl,
+            Section::Columns,
+            Section::Indexes,
+            Section::ForeignKeys,
+        ] {
             let id = ("structure-section", section as usize);
             let active = self.section == section;
             let mut button = Button::new(id).label(t(section.label())).ghost();
@@ -1205,6 +1224,216 @@ impl StructureView {
         body.into_any_element()
     }
 
+    fn split_csv(raw: &str) -> Vec<String> {
+        raw.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn render_foreign_keys(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let read_only = self.state.read(cx).is_structure_read_only(self.tab);
+        let theme = cx.theme();
+        let mut items: Vec<(String, String, bool)> = {
+            let state = self.state.read(cx);
+            let Some(tab) = state.tab(self.tab) else {
+                return div().into_any_element();
+            };
+            let mut out = Vec::new();
+            for fk in &tab.structure_fks {
+                let dropped = tab
+                    .structure_changes
+                    .fk_ops
+                    .iter()
+                    .any(|op| matches!(op, FkOp::Drop { name } if name == &fk.name));
+                if dropped {
+                    continue;
+                }
+                out.push((
+                    fk.name.clone(),
+                    format!(
+                        "({}) → {} ({})",
+                        fk.columns.join(", "),
+                        fk.ref_table,
+                        fk.ref_columns.join(", ")
+                    ),
+                    false,
+                ));
+            }
+            for op in &tab.structure_changes.fk_ops {
+                if let FkOp::Create {
+                    name,
+                    columns,
+                    ref_table,
+                    ref_columns,
+                } = op
+                {
+                    out.push((
+                        name.clone(),
+                        format!(
+                            "({}) → {} ({}) · {}",
+                            columns.join(", "),
+                            ref_table,
+                            ref_columns.join(", "),
+                            t("待添加")
+                        ),
+                        true,
+                    ));
+                }
+            }
+            out
+        };
+
+        let mut body = div().v_flex().flex_1().min_h_0().gap_1().p_2();
+        if !read_only {
+            body = body.child(
+                div().h_flex().gap_2().child(
+                    Button::new(("fk-new", self.tab))
+                        .label(t("添加外键"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_fk_form = true;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        if items.is_empty() {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(t("暂无外键")),
+            );
+        }
+        for (ix, (name, detail, pending)) in items.drain(..).enumerate() {
+            let tab = self.tab;
+            let drop_name = name.clone();
+            body = body.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if pending {
+                        theme.warning.opacity(0.12)
+                    } else {
+                        theme.muted
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .v_flex()
+                            .child(div().text_sm().child(name))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(detail),
+                            ),
+                    )
+                    .when(!read_only, |row| {
+                        row.child(
+                            Button::new(format!("fk-drop-{tab}-{ix}"))
+                                .ghost()
+                                .label(t("删除外键"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.update(cx, |state, cx| {
+                                        state.structure_remove_fk(tab, &drop_name);
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
+        if self.show_fk_form && !read_only {
+            body = body.child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .p_2()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .child(Input::new(&self.fk_name))
+                    .child(Input::new(&self.fk_columns))
+                    .child(Input::new(&self.fk_ref_table))
+                    .child(Input::new(&self.fk_ref_columns))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new(("fk-save", self.tab))
+                                    .primary()
+                                    .label(t("保存"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let name = this.fk_name.read(cx).value().to_string();
+                                        let columns =
+                                            Self::split_csv(&this.fk_columns.read(cx).value());
+                                        let ref_table =
+                                            this.fk_ref_table.read(cx).value().trim().to_string();
+                                        let ref_columns =
+                                            Self::split_csv(&this.fk_ref_columns.read(cx).value());
+                                        if columns.is_empty() || ref_columns.is_empty() {
+                                            this.state.update(cx, |state, cx| {
+                                                state.set_tab_status(
+                                                    this.tab,
+                                                    t("外键至少需要本表列与目标列").into(),
+                                                );
+                                                cx.notify();
+                                            });
+                                            return;
+                                        }
+                                        let tab = this.tab;
+                                        this.state.update(cx, |state, cx| {
+                                            state.structure_add_fk(
+                                                tab,
+                                                name,
+                                                columns,
+                                                ref_table,
+                                                ref_columns,
+                                            );
+                                            cx.notify();
+                                        });
+                                        this.fk_name.update(cx, |i, cx| {
+                                            i.set_value("", window, cx);
+                                        });
+                                        this.fk_columns.update(cx, |i, cx| {
+                                            i.set_value("", window, cx);
+                                        });
+                                        this.fk_ref_table.update(cx, |i, cx| {
+                                            i.set_value("", window, cx);
+                                        });
+                                        this.fk_ref_columns.update(cx, |i, cx| {
+                                            i.set_value("", window, cx);
+                                        });
+                                        this.show_fk_form = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("fk-cancel", self.tab))
+                                    .label(t("取消"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_fk_form = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        let _ = window;
+        body.into_any_element()
+    }
+
     fn render_ddl(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ddl = self
@@ -1239,7 +1468,9 @@ impl StructureView {
         if tab.structure_changes.is_empty() {
             return div().into_any_element();
         }
-        let count = tab.structure_changes.column_ops.len() + tab.structure_changes.index_ops.len();
+        let count = tab.structure_changes.column_ops.len()
+            + tab.structure_changes.index_ops.len()
+            + tab.structure_changes.fk_ops.len();
         let sqls = state.structure_preview_sql(self.tab);
         let unsupported = sqls.is_empty();
         let theme = cx.theme();
@@ -1342,6 +1573,7 @@ impl Render for StructureView {
             Section::Ddl => self.render_ddl(cx).into_any_element(),
             Section::Columns => self.render_columns(cx).into_any_element(),
             Section::Indexes => self.render_indexes(window, cx).into_any_element(),
+            Section::ForeignKeys => self.render_foreign_keys(window, cx).into_any_element(),
         };
         div()
             .v_flex()

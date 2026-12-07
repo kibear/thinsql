@@ -506,6 +506,7 @@ fn structure_editor_round_trip() {
             },
         }],
         index_ops: Vec::new(),
+        fk_ops: Vec::new(),
     };
     let sqls = build_structure_sql(DriverKind::MySql, &table, &change);
     assert_eq!(sqls.len(), 1);
@@ -526,6 +527,7 @@ fn structure_editor_round_trip() {
             columns: vec!["name".into(), "note".into()],
             unique: true,
         }],
+        fk_ops: Vec::new(),
     };
     let sqls = build_structure_sql(DriverKind::MySql, &table, &composite);
     assert_eq!(

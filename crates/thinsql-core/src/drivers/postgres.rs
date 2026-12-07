@@ -721,6 +721,82 @@ impl DatabaseProvider for PostgresProvider {
     ) -> Result<Vec<String>, Error> {
         Ok(build_postgres_alter(table, change))
     }
+
+    fn table_ddl(&mut self, table: &TableRef) -> Result<String, Error> {
+        let columns = self.list_columns(table)?;
+        let indexes = self.list_indexes(table)?;
+        let fks = self.list_foreign_keys(table)?;
+        let target = self.capabilities().quote_table(table);
+        let mut lines = Vec::new();
+        lines.push(format!("CREATE TABLE {target} ("));
+        let mut parts = Vec::new();
+        let mut pk_cols = Vec::new();
+        for col in &columns {
+            let mut def = format!("  {} {}", quote_ident(&col.name), col.type_name);
+            if !col.nullable {
+                def.push_str(" NOT NULL");
+            }
+            if let Some(default) = &col.default {
+                def.push_str(" DEFAULT ");
+                def.push_str(default);
+            }
+            if col.is_primary_key {
+                pk_cols.push(col.name.clone());
+            }
+            parts.push(def);
+        }
+        if !pk_cols.is_empty() {
+            let pk = pk_cols
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("  PRIMARY KEY ({pk})"));
+        }
+        for fk in &fks {
+            let cols = fk
+                .columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let refs = fk
+                .ref_columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "  CONSTRAINT {} FOREIGN KEY ({cols}) REFERENCES {} ({refs})",
+                quote_ident(&fk.name),
+                quote_ident(&fk.ref_table)
+            ));
+        }
+        lines.push(parts.join(",\n"));
+        lines.push(");".into());
+        for idx in indexes {
+            if idx
+                .columns
+                .iter()
+                .all(|c| pk_cols.iter().any(|pk| pk == c))
+                && idx.unique
+            {
+                continue;
+            }
+            let cols = idx
+                .columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let unique = if idx.unique { "UNIQUE " } else { "" };
+            lines.push(format!(
+                "CREATE {unique}INDEX {} ON {target} ({cols});",
+                quote_ident(&idx.name)
+            ));
+        }
+        Ok(lines.join("\n"))
+    }
 }
 
 fn quote_ident(name: &str) -> String {
@@ -773,6 +849,15 @@ pub fn build_postgres_alter(table: &TableRef, change: &StructureChange) -> Vec<S
     }
     .quote_table(table);
     let mut sqls = Vec::new();
+
+    for op in &change.fk_ops {
+        if let crate::model::FkOp::Drop { name } = op {
+            sqls.push(format!(
+                "ALTER TABLE {target} DROP CONSTRAINT {}",
+                quote_ident(name)
+            ));
+        }
+    }
 
     for op in &change.index_ops {
         if let IndexOp::Drop { name } = op {
@@ -868,6 +953,37 @@ pub fn build_postgres_alter(table: &TableRef, change: &StructureChange) -> Vec<S
             sqls.push(format!(
                 "CREATE {unique}INDEX {} ON {target} ({cols})",
                 quote_ident(&idx_name)
+            ));
+        }
+    }
+
+    for op in &change.fk_ops {
+        if let crate::model::FkOp::Create {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+        } = op
+        {
+            let cols = columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let refs = ref_columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let constraint = if name.trim().is_empty() {
+                format!("{}_{}_fkey", table.name, columns.first().map(String::as_str).unwrap_or("col"))
+            } else {
+                name.clone()
+            };
+            sqls.push(format!(
+                "ALTER TABLE {target} ADD CONSTRAINT {} FOREIGN KEY ({cols}) REFERENCES {} ({refs})",
+                quote_ident(&constraint),
+                quote_ident(ref_table)
             ));
         }
     }

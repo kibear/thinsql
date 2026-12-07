@@ -55,16 +55,25 @@ fn quote_ident(name: &str, quote: char) -> String {
     )
 }
 
+/// 生成预览排序子句正文（不含 `ORDER BY`）：`quoted_col ASC|DESC`。
+pub fn table_order_clause(kind: DriverKind, column: &str, ascending: bool) -> String {
+    let q = kind.identifier_quote();
+    let dir = if ascending { "ASC" } else { "DESC" };
+    format!("{} {dir}", quote_ident(column, q))
+}
+
 /// 生成"预览整张表"的 SQL。分页由我们控制，因此可以安全地 LIMIT/OFFSET，
 /// 不需要把用户手写的语句包成子查询。
 ///
 /// `filter` 是不含 `WHERE` 关键字的 SQL 片段（空或空白视为无筛选），
 /// 由调用方原样嵌入——与 DBeaver 滤镜框同级，不做 AST 校验。
+/// `order` 是不含 `ORDER BY` 的排序片段（通常来自 [`table_order_clause`]）。
 pub fn table_preview_sql(
     kind: DriverKind,
     table: &TableRef,
     page: Page,
     filter: Option<&str>,
+    order: Option<&str>,
 ) -> String {
     let q = kind.identifier_quote();
     let target = match &table.schema {
@@ -75,13 +84,17 @@ pub fn table_preview_sql(
         Some(expr) => format!(" WHERE {expr}"),
         None => String::new(),
     };
+    let order_clause = match order.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expr) => format!(" ORDER BY {expr}"),
+        None => String::new(),
+    };
     match kind {
         DriverKind::Oracle => format!(
-            "SELECT * FROM {target}{where_clause} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+            "SELECT * FROM {target}{where_clause}{order_clause} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
             page.offset, page.limit
         ),
         DriverKind::MySql | DriverKind::Postgres => format!(
-            "SELECT * FROM {target}{where_clause} LIMIT {} OFFSET {}",
+            "SELECT * FROM {target}{where_clause}{order_clause} LIMIT {} OFFSET {}",
             page.limit, page.offset
         ),
     }
@@ -356,16 +369,31 @@ pub enum IndexOp {
     },
 }
 
-/// 一次表结构编辑的暂存集合。顺序：删索引 → 列变更 → 建索引。
+/// 一条外键变更。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FkOp {
+    Create {
+        name: String,
+        columns: Vec<String>,
+        ref_table: String,
+        ref_columns: Vec<String>,
+    },
+    Drop {
+        name: String,
+    },
+}
+
+/// 一次表结构编辑的暂存集合。顺序：删外键 → 删索引 → 列变更 → 建索引 → 建外键。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StructureChange {
     pub column_ops: Vec<ColumnOp>,
     pub index_ops: Vec<IndexOp>,
+    pub fk_ops: Vec<FkOp>,
 }
 
 impl StructureChange {
     pub fn is_empty(&self) -> bool {
-        self.column_ops.is_empty() && self.index_ops.is_empty()
+        self.column_ops.is_empty() && self.index_ops.is_empty() && self.fk_ops.is_empty()
     }
 }
 
@@ -512,7 +540,7 @@ mod tests {
     #[test]
     fn preview_sql_quotes_per_dialect_and_pages() {
         let table = TableRef::new(Some("db".into()), "users");
-        let sql = table_preview_sql(DriverKind::MySql, &table, Page::with_limit(50), None);
+        let sql = table_preview_sql(DriverKind::MySql, &table, Page::with_limit(50), None, None);
         assert_eq!(sql, "SELECT * FROM `db`.`users` LIMIT 50 OFFSET 0");
 
         let sql = table_preview_sql(
@@ -522,6 +550,7 @@ mod tests {
                 offset: 100,
                 limit: 50,
             },
+            None,
             None,
         );
         assert_eq!(sql, "SELECT * FROM \"db\".\"users\" LIMIT 50 OFFSET 100");
@@ -534,6 +563,7 @@ mod tests {
                 limit: 50,
             },
             None,
+            None,
         );
         assert_eq!(
             sql,
@@ -544,7 +574,7 @@ mod tests {
     #[test]
     fn preview_sql_escapes_embedded_quote_in_identifier() {
         let table = TableRef::new(None, "we`ird");
-        let sql = table_preview_sql(DriverKind::MySql, &table, Page::first(), None);
+        let sql = table_preview_sql(DriverKind::MySql, &table, Page::first(), None, None);
         assert!(sql.contains("`we``ird`"), "反引号必须翻倍，实际: {sql}");
     }
 
@@ -556,6 +586,7 @@ mod tests {
             &table,
             Page::with_limit(50),
             Some("status = 1 AND name LIKE '%a%'"),
+            None,
         );
         assert_eq!(
             sql,
@@ -566,10 +597,29 @@ mod tests {
     #[test]
     fn preview_sql_ignores_blank_filter() {
         let table = TableRef::new(None, "t");
-        let sql = table_preview_sql(DriverKind::Postgres, &table, Page::with_limit(10), Some("  "));
+        let sql =
+            table_preview_sql(DriverKind::Postgres, &table, Page::with_limit(10), Some("  "), None);
         assert_eq!(sql, "SELECT * FROM \"t\" LIMIT 10 OFFSET 0");
-        let sql = table_preview_sql(DriverKind::Postgres, &table, Page::with_limit(10), Some(""));
+        let sql =
+            table_preview_sql(DriverKind::Postgres, &table, Page::with_limit(10), Some(""), None);
         assert_eq!(sql, "SELECT * FROM \"t\" LIMIT 10 OFFSET 0");
+    }
+
+    #[test]
+    fn preview_sql_inserts_order_by() {
+        let table = TableRef::new(Some("db".into()), "users");
+        let order = table_order_clause(DriverKind::MySql, "id", false);
+        let sql = table_preview_sql(
+            DriverKind::MySql,
+            &table,
+            Page::with_limit(50),
+            None,
+            Some(&order),
+        );
+        assert_eq!(
+            sql,
+            "SELECT * FROM `db`.`users` ORDER BY `id` DESC LIMIT 50 OFFSET 0"
+        );
     }
 
     #[test]

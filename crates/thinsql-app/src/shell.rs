@@ -10,6 +10,7 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
+use crate::actions::{self, NewQuery};
 use crate::i18n::{t, tr};
 use crate::panels::connection_dialog::open_connection_dialog;
 use crate::panels::driver_manager::open_driver_manager;
@@ -182,6 +183,14 @@ impl Shell {
     }
 }
 
+impl Shell {
+    fn on_new_query(&mut self, _: &NewQuery, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.open_query_tab(window, cx);
+        });
+    }
+}
+
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::log_first_frame();
@@ -194,6 +203,9 @@ impl Render for Shell {
             .size_full()
             .bg(background)
             .text_color(foreground)
+            .key_context(actions::SHELL_CONTEXT)
+            .track_focus(&cx.focus_handle())
+            .on_action(cx.listener(Self::on_new_query))
             .child(self.render_title_bar(cx))
             .child(
                 div().flex_1().min_h_0().child(

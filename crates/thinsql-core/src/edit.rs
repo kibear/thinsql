@@ -145,7 +145,8 @@ pub fn build_structure_sql(
 ) -> Vec<String> {
     match kind {
         DriverKind::MySql => crate::drivers::mysql::build_mysql_alter(table, change),
-        DriverKind::Postgres | DriverKind::Oracle => Vec::new(),
+        DriverKind::Postgres => crate::drivers::postgres::build_postgres_alter(table, change),
+        DriverKind::Oracle => crate::drivers::oracle::build_oracle_alter(table, change),
     }
 }
 
@@ -341,6 +342,7 @@ mod tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
+    use crate::model::ColumnOp;
 
     fn columns(names: &[&str]) -> Vec<ResultColumn> {
         names
@@ -388,5 +390,21 @@ mod key_tests {
         let key = locate_key(&["a".to_string(), "b".to_string()], &cols, &row).unwrap();
         assert_eq!(key[0].0, "a");
         assert_eq!(key[1].0, "b");
+    }
+
+    #[test]
+    fn structure_sql_routes_to_postgres_and_oracle() {
+        let table_ref = TableRef::new(Some("db".into()), "users");
+        let structure = StructureChange {
+            column_ops: vec![ColumnOp::Drop {
+                name: "obsolete".into(),
+            }],
+            index_ops: vec![],
+            fk_ops: vec![],
+        };
+        let pg = build_structure_sql(DriverKind::Postgres, &table_ref, &structure);
+        assert_eq!(pg, vec!["ALTER TABLE \"db\".\"users\" DROP COLUMN \"obsolete\""]);
+        let ora = build_structure_sql(DriverKind::Oracle, &table_ref, &structure);
+        assert_eq!(ora, vec!["ALTER TABLE \"db\".\"users\" DROP COLUMN \"obsolete\""]);
     }
 }

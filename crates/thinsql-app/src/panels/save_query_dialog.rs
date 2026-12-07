@@ -84,3 +84,64 @@ pub fn open_save_query_dialog(
             })
     });
 }
+
+/// 重命名侧栏里已保存的查询。
+pub fn open_rename_saved_query_dialog(
+    state: Entity<AppState>,
+    id: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let default_name = state
+        .read(cx)
+        .saved_queries
+        .find(&id)
+        .map(|q| q.name.clone())
+        .unwrap_or_default();
+    if default_name.is_empty() {
+        window.push_notification(Notification::error(t("保存的查询不存在")), cx);
+        return;
+    }
+
+    let name_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(t("查询名称"))
+            .default_value(default_name)
+    });
+
+    window.open_dialog(cx, move |dialog, _, _| {
+        let state = state.clone();
+        let name_input = name_input.clone();
+        let id = id.clone();
+        dialog
+            .title(t("重命名查询"))
+            .child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .w(px(360.))
+                    .child(Input::new(&name_input)),
+            )
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(t("保存"))
+                    .ok_variant(ButtonVariant::Primary)
+                    .cancel_text(t("取消")),
+            )
+            .on_ok(move |_, window, app| {
+                let name = name_input.read(app).value().to_string();
+                let result = state.update(app, |state, cx| {
+                    let result = state.rename_saved_query(&id, name);
+                    cx.notify();
+                    result
+                });
+                match result {
+                    Ok(()) => true,
+                    Err(msg) => {
+                        window.push_notification(Notification::error(msg), app);
+                        false
+                    }
+                }
+            })
+    });
+}

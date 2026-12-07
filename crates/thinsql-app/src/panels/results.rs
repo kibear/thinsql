@@ -9,9 +9,12 @@ use std::sync::Arc;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::IconName;
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -167,7 +170,7 @@ impl TableDelegate for ResultDelegate {
         base + inserts
     }
 
-    fn column(&self, col_ix: usize, _: &App) -> Column {
+    fn column(&self, col_ix: usize, cx: &App) -> Column {
         if col_ix == 0 {
             return Column::new("_row", "")
                 .width(px(48.))
@@ -182,7 +185,17 @@ impl TableDelegate for ResultDelegate {
             .and_then(|r| r.columns.get(data_ix))
             .map(|c: &ResultColumn| c.name.clone())
             .unwrap_or_default();
-        Column::new(format!("c{data_ix}"), name)
+        let order = self
+            .state
+            .read(cx)
+            .tab(self.tab)
+            .and_then(|tab| tab.data_order.clone());
+        let label = match order {
+            Some((col, true)) if col == name => format!("{name} ↑"),
+            Some((col, false)) if col == name => format!("{name} ↓"),
+            _ => name,
+        };
+        Column::new(format!("c{data_ix}"), label)
             .width(px(160.))
             .resizable(true)
     }
@@ -262,7 +275,19 @@ impl TableDelegate for ResultDelegate {
                         table.refresh(cx);
                     });
                     let indices = table.read(menu_cx).delegate().selected_indices();
-                    fill_selection_menu(menu, window, menu_cx, state.clone(), tab, indices)
+                    let menu = fill_selection_menu(
+                        menu,
+                        window,
+                        menu_cx,
+                        state.clone(),
+                        tab,
+                        indices,
+                    );
+                    if col_ix == 0 {
+                        return menu;
+                    }
+                    let data_ix = col_ix - 1;
+                    fill_cell_menu(menu, window, menu_cx, state.clone(), tab, row_ix, data_ix)
                 })
         };
 
@@ -589,6 +614,91 @@ impl ResultsView {
     }
 }
 
+fn open_cell_edit_dialog(
+    state: Entity<AppState>,
+    tab: TabId,
+    row: usize,
+    col: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let outcome = state.update(cx, |state, cx| {
+        let result = state.start_edit(tab, row, col);
+        cx.notify();
+        result
+    });
+    let target = match outcome {
+        Ok(target) => target,
+        Err(msg) => {
+            window.push_notification(Notification::error(msg), cx);
+            return;
+        }
+    };
+    let initial = {
+        let app = state.read(cx);
+        app.tab(tab)
+            .and_then(|tab_state| {
+                pending_cell_value(
+                    &tab_state.pending_changes,
+                    &target.key,
+                    &target.column_name,
+                )
+            })
+            .map(|v| v.display())
+            .unwrap_or_else(|| target.original.display())
+    };
+    let input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .rows(8)
+            .default_value(initial)
+    });
+    window.open_dialog(cx, move |dialog, _, _| {
+        let state = state.clone();
+        let input = input.clone();
+        let target = target.clone();
+        dialog
+            .title(t("编辑单元格"))
+            .child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .w(px(480.))
+                    .child(Textarea::new(&input).w_full().h(px(220.))),
+            )
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(t("保存"))
+                    .ok_variant(ButtonVariant::Primary)
+                    .cancel_text(t("取消")),
+            )
+            .on_ok(move |_, _, app| {
+                let text = input.read(app).value().to_string();
+                let value = value_from_input(&target.type_name, &text);
+                state.update(app, |state, cx| {
+                    state.stage_change(tab, &target, value);
+                    cx.notify();
+                });
+                true
+            })
+    });
+}
+
+fn fill_cell_menu(
+    menu: PopupMenu,
+    _window: &mut Window,
+    _cx: &mut App,
+    state: Entity<AppState>,
+    tab: TabId,
+    row: usize,
+    col: usize,
+) -> PopupMenu {
+    menu.item(PopupMenuItem::separator()).item(
+        PopupMenuItem::new(t("在对话框中编辑…")).on_click(move |_, window, app| {
+            open_cell_edit_dialog(state.clone(), tab, row, col, window, app);
+        }),
+    )
+}
+
 /// 选中行的右键菜单：复制 / 导出为二级菜单，删除为单项。
 fn fill_selection_menu(
     menu: PopupMenu,
@@ -689,16 +799,27 @@ impl Render for ResultsView {
             .result()
             .map(|r| r.has_more)
             .unwrap_or(false);
-        let (is_table_tab, can_close_results) = {
+        let (is_table_tab, can_close_results, missing_pk, sort_columns) = {
             let state = self.state.read(cx);
             match state.tab(self.tab) {
-                Some(tab) => (
-                    tab.is_table_tab(),
-                    tab.result.is_some()
-                        || !tab.statements.is_empty()
-                        || !tab.pending_changes.is_empty(),
-                ),
-                None => (false, false),
+                Some(tab) => {
+                    let cols = tab
+                        .result
+                        .as_ref()
+                        .map(|r| r.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    (
+                        tab.is_table_tab(),
+                        tab.result.is_some()
+                            || !tab.statements.is_empty()
+                            || !tab.pending_changes.is_empty(),
+                        tab.is_table_tab()
+                            && tab.result.is_some()
+                            && tab.current_pk.is_empty(),
+                        cols,
+                    )
+                }
+                None => (false, false, false, Vec::new()),
             }
         };
 
@@ -707,6 +828,19 @@ impl Render for ResultsView {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .when(missing_pk, |root| {
+                root.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.warning.opacity(0.15))
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(t("无主键，结果只读；无法编辑或删除行")),
+                )
+            })
             .child(
                 div()
                     .h_flex()
@@ -751,6 +885,52 @@ impl Render for ResultsView {
                                         });
                                     }
                                 })),
+                        )
+                        .child(
+                            Button::new(("table-sort", self.tab))
+                                .ghost()
+                                .label(t("排序"))
+                                .dropdown_menu({
+                                    let state = self.state.clone();
+                                    let tab = self.tab;
+                                    let cols = sort_columns.clone();
+                                    move |menu, _, _| {
+                                        let mut menu = menu;
+                                        for col in cols.clone() {
+                                            for (label, asc) in [
+                                                (format!("{} · {}", col, t("升序")), true),
+                                                (format!("{} · {}", col, t("降序")), false),
+                                            ] {
+                                                let state = state.clone();
+                                                let col = col.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label).on_click(
+                                                        move |_, _, app| {
+                                                            state.update(app, |s, cx| {
+                                                                s.apply_table_sort(
+                                                                    tab,
+                                                                    Some((col.clone(), asc)),
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        let state = state.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(t("清除排序")).on_click(
+                                                move |_, _, app| {
+                                                    state.update(app, |s, cx| {
+                                                        s.apply_table_sort(tab, None);
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                    }
+                                }),
                         )
                         .child(
                             Button::new(("table-refresh", self.tab))

@@ -76,6 +76,133 @@ fn csv_field(text: &str) -> String {
     }
 }
 
+/// 解析简单 CSV（首行表头）。支持引号字段与字段内换行。
+pub fn parse_csv(text: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let rows = parse_csv_rows(text)?;
+    if rows.is_empty() {
+        return Err("CSV 为空或无法解析".into());
+    }
+    let mut iter = rows.into_iter();
+    let headers = iter.next().unwrap_or_default();
+    if headers.is_empty() || headers.iter().all(|h| h.trim().is_empty()) {
+        return Err("CSV 为空或无法解析".into());
+    }
+    let width = headers.len();
+    let mut body = Vec::new();
+    for mut row in iter {
+        if row.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        if row.len() < width {
+            row.resize(width, String::new());
+        } else if row.len() > width {
+            row.truncate(width);
+        }
+        body.push(row);
+    }
+    Ok((headers, body))
+}
+
+fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else if field.is_empty() {
+                    in_quotes = true;
+                } else {
+                    field.push('"');
+                }
+            }
+            ',' if !in_quotes => {
+                row.push(std::mem::take(&mut field));
+            }
+            '\n' if !in_quotes => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            '\r' if !in_quotes => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            other => field.push(other),
+        }
+    }
+    if in_quotes {
+        return Err("CSV 引号未闭合".into());
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// 把 CSV 行转成 INSERT（空单元格 → NULL）。`max_rows` 限制生成行数。
+pub fn csv_to_insert(
+    table: &str,
+    headers: &[String],
+    rows: &[Vec<String>],
+    escape: EscapeStyle,
+    max_rows: usize,
+) -> String {
+    if headers.is_empty() || rows.is_empty() || max_rows == 0 {
+        return String::new();
+    }
+    let cols = headers
+        .iter()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty())
+        .collect::<Vec<_>>();
+    if cols.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("INSERT INTO {table} ({}) VALUES\n", cols.join(", "));
+    let take = rows.len().min(max_rows);
+    for (ix, row) in rows.iter().take(take).enumerate() {
+        let values = cols
+            .iter()
+            .enumerate()
+            .map(|(ci, _)| {
+                let raw = row.get(ci).map(String::as_str).unwrap_or("").trim();
+                if raw.is_empty() {
+                    "NULL".to_string()
+                } else {
+                    sql_literal(&Value::Text(raw.to_string()), escape)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("  ({values})"));
+        if ix + 1 < take {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(";\n");
+    if rows.len() > max_rows {
+        out.push_str(&format!(
+            "-- truncated: showed {max_rows} of {} rows\n",
+            rows.len()
+        ));
+    }
+    out
+}
+
 /// JSON：数值保持数字、空值保持 null，其余按字符串。
 pub fn to_json(columns: &[ResultColumn], rows: &[Vec<Value>]) -> String {
     let mut out = String::from("[\n");
@@ -293,5 +420,17 @@ mod tests {
         assert!(bytes.len() > 100, "xlsx 应有实质内容");
         // ZIP/OOXML 魔数
         assert_eq!(&bytes[..2], b"PK");
+    }
+
+    #[test]
+    fn parse_csv_round_trips_quoted_fields() {
+        let (headers, body) =
+            parse_csv("id,name\n1,\"a,b\"\n2,plain\n").expect("parse");
+        assert_eq!(headers, vec!["id", "name"]);
+        assert_eq!(body.len(), 2);
+        assert_eq!(body[0], vec!["1".to_string(), "a,b".to_string()]);
+        let sql = csv_to_insert("`t`", &headers, &body, EscapeStyle::Backslash, 10);
+        assert!(sql.contains("INSERT INTO `t` (id, name) VALUES"));
+        assert!(sql.contains("('1', 'a,b')"));
     }
 }

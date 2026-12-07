@@ -118,6 +118,9 @@ pub struct AppSettings {
     pub log_level: LogLevelPref,
     /// 界面语言；System 表示跟随系统 locale，重启后生效。
     pub language: LanguagePref,
+    /// 上次导出文件所在目录；空串表示回退到用户主目录。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_export_dir: String,
 }
 
 impl Default for AppSettings {
@@ -134,6 +137,7 @@ impl Default for AppSettings {
             default_read_only: true,
             log_level: LogLevelPref::Info,
             language: LanguagePref::System,
+            last_export_dir: String::new(),
         }
     }
 }

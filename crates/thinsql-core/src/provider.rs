@@ -108,6 +108,19 @@ pub trait DatabaseProvider: Send {
         ))
     }
 
+    /// 读取视图 / 过程 / 函数等对象定义。默认不支持。
+    fn object_ddl(
+        &mut self,
+        _schema: Option<&str>,
+        _kind: ObjectKind,
+        _name: &str,
+    ) -> Result<String, Error> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "当前驱动不支持读取该对象定义",
+        ))
+    }
+
     /// 把结构变更翻译成方言 SQL（仅预览，不执行）。
     fn generate_alter(
         &mut self,
