@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
@@ -5,6 +7,18 @@ use thinsql_app::shell::Shell;
 use thinsql_app::{perf, single_instance, theme};
 #[cfg(target_os = "linux")]
 use thinsql_app::platform_x11;
+
+/// 打包元数据里的 icons/ 不会自动进运行时窗口；X11 任务栏读的是 WindowOptions.icon。
+fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    let bytes = include_bytes!("../icons/256x256.png");
+    match image::load_from_memory(bytes) {
+        Ok(img) => Some(Arc::new(img.into_rgba8())),
+        Err(err) => {
+            tracing::warn!(error = %err, "加载窗口图标失败");
+            None
+        }
+    }
+}
 
 fn window_options() -> WindowOptions {
     WindowOptions {
@@ -17,6 +31,7 @@ fn window_options() -> WindowOptions {
         // TitleBar 只能画在下面，看起来顶栏还是白的。
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some("thinsql".into()),
+        icon: window_icon(),
         ..TitleBar::window_options()
     }
 }

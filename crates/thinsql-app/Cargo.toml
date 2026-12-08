@@ -25,6 +25,8 @@ icons = [
 [dependencies]
 anyhow = "1"
 gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
+# 仅解码窗口图标 PNG；与 gpui 传递依赖同主版本，避免两套 image
+image = { version = "0.25", default-features = false, features = ["png"] }
 lsp-types = "0.97"
 thinsql-core.workspace = true
 tracing = "0.1"

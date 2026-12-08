@@ -103,8 +103,11 @@ impl ResultDelegate {
         }
         let result = self.result()?;
         let base = result.rows.len();
+        let inserts = pending_inserts(&tab.pending_changes).len();
         if row_ix >= base {
-            return Some(RowPendingKind::Inserted);
+            // stripe filler 的 row_ix 也 ≥ base；只有草稿插入行才标 Inserted
+            return is_pending_insert_row(row_ix, base, inserts)
+                .then_some(RowPendingKind::Inserted);
         }
         if tab.current_pk.is_empty() {
             return None;
@@ -404,6 +407,8 @@ impl ResultsView {
         let table = cx.new(|cx| {
             TableState::new(ResultDelegate::new(state.clone(), tab), window, cx)
                 .cell_selectable(true)
+                // 自带窄 row header 会在自定义序号列左侧留空；关掉后序号贴左边
+                .row_header(false)
                 .row_selectable(true)
                 .select_on_modifier_click(false)
         });
@@ -1156,6 +1161,11 @@ impl ResultsView {
     }
 }
 
+/// 结果网格行下标是否落在待插入草稿区（不含 DataTable stripe filler）。
+fn is_pending_insert_row(row_ix: usize, base_rows: usize, insert_count: usize) -> bool {
+    row_ix >= base_rows && row_ix < base_rows + insert_count
+}
+
 /// 语句摘要的一行：#、状态、返回行、影响行、耗时共用固定列宽，
 /// 让多行之间可以纵向对比。
 fn statement_row(
@@ -1178,4 +1188,20 @@ fn statement_row(
         .child(div().flex_1().child(rows))
         .child(div().w_16().child(affected))
         .child(div().w_16().text_right().child(elapsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pending_insert_row;
+
+    #[test]
+    fn stripe_filler_rows_are_not_pending_inserts() {
+        // 3 行结果 + 0 草稿；row 3+ 是 stripe filler
+        assert!(!is_pending_insert_row(3, 3, 0));
+        assert!(!is_pending_insert_row(10, 3, 0));
+        // 有 1 条草稿时只有 base..base+1 是插入行
+        assert!(is_pending_insert_row(3, 3, 1));
+        assert!(!is_pending_insert_row(4, 3, 1));
+        assert!(!is_pending_insert_row(2, 3, 1));
+    }
 }
