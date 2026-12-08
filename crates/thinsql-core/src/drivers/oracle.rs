@@ -349,25 +349,19 @@ fn collect_cursor(
         .collect();
 
     let limit = page.limit as usize;
-    // 客户端侧跳过 offset：表预览 SQL 已含 OFFSET/FETCH；任意查询仍按 limit 截断。
-    let skip = page.offset as usize;
-    let mut seen = 0usize;
+    // 不分页 offset：表预览 SQL 已含 OFFSET/FETCH；任意 SQL 的「加载更多」由上层禁用。
+    // 这里只按 page.limit 物化，多读到的一行仅用于 has_more。
 
     while let Some(row_result) = cursor.next() {
         if provider::is_cancelled(cancel) {
             return Err(Error::cancelled());
         }
         let row = row_result.map_err(map_oracle_error)?;
-        if seen < skip {
-            seen += 1;
-            continue;
-        }
         if result.rows.len() >= limit {
             result.has_more = true;
             break;
         }
         result.rows.push(convert_row(&row));
-        seen += 1;
     }
     result.elapsed = started.elapsed();
     Ok(result)

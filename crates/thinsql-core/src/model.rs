@@ -88,14 +88,16 @@ pub fn table_preview_sql(
         Some(expr) => format!(" ORDER BY {expr}"),
         None => String::new(),
     };
+    // FETCH/LIMIT 用 probe_limit：多取一行供驱动判断 has_more，物化仍按 page.limit。
+    let fetch = page.probe_limit();
     match kind {
         DriverKind::Oracle => format!(
             "SELECT * FROM {target}{where_clause}{order_clause} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
-            page.offset, page.limit
+            page.offset, fetch
         ),
         DriverKind::MySql | DriverKind::Postgres => format!(
             "SELECT * FROM {target}{where_clause}{order_clause} LIMIT {} OFFSET {}",
-            page.limit, page.offset
+            fetch, page.offset
         ),
     }
 }
@@ -541,7 +543,8 @@ mod tests {
     fn preview_sql_quotes_per_dialect_and_pages() {
         let table = TableRef::new(Some("db".into()), "users");
         let sql = table_preview_sql(DriverKind::MySql, &table, Page::with_limit(50), None, None);
-        assert_eq!(sql, "SELECT * FROM `db`.`users` LIMIT 50 OFFSET 0");
+        // LIMIT 用 probe_limit（多取一行判 has_more），OFFSET 仍是 page.offset
+        assert_eq!(sql, "SELECT * FROM `db`.`users` LIMIT 51 OFFSET 0");
 
         let sql = table_preview_sql(
             DriverKind::Postgres,
@@ -553,7 +556,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(sql, "SELECT * FROM \"db\".\"users\" LIMIT 50 OFFSET 100");
+        assert_eq!(sql, "SELECT * FROM \"db\".\"users\" LIMIT 51 OFFSET 100");
 
         let sql = table_preview_sql(
             DriverKind::Oracle,
@@ -567,7 +570,7 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT * FROM \"db\".\"users\" OFFSET 100 ROWS FETCH NEXT 50 ROWS ONLY"
+            "SELECT * FROM \"db\".\"users\" OFFSET 100 ROWS FETCH NEXT 51 ROWS ONLY"
         );
     }
 
@@ -590,7 +593,7 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT * FROM `db`.`users` WHERE status = 1 AND name LIKE '%a%' LIMIT 50 OFFSET 0"
+            "SELECT * FROM `db`.`users` WHERE status = 1 AND name LIKE '%a%' LIMIT 51 OFFSET 0"
         );
     }
 
@@ -599,10 +602,10 @@ mod tests {
         let table = TableRef::new(None, "t");
         let sql =
             table_preview_sql(DriverKind::Postgres, &table, Page::with_limit(10), Some("  "), None);
-        assert_eq!(sql, "SELECT * FROM \"t\" LIMIT 10 OFFSET 0");
+        assert_eq!(sql, "SELECT * FROM \"t\" LIMIT 11 OFFSET 0");
         let sql =
             table_preview_sql(DriverKind::Postgres, &table, Page::with_limit(10), Some(""), None);
-        assert_eq!(sql, "SELECT * FROM \"t\" LIMIT 10 OFFSET 0");
+        assert_eq!(sql, "SELECT * FROM \"t\" LIMIT 11 OFFSET 0");
     }
 
     #[test]
@@ -618,7 +621,7 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT * FROM `db`.`users` ORDER BY `id` DESC LIMIT 50 OFFSET 0"
+            "SELECT * FROM `db`.`users` ORDER BY `id` DESC LIMIT 51 OFFSET 0"
         );
     }
 

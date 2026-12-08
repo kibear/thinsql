@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::dialog::{DialogButtonProps, DialogFooter};
 use gpui_kit::component::IconName;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::theme::ActiveTheme;
@@ -121,33 +121,64 @@ impl Render for DriverManagerForm {
                         }),
                 )
                 .when(is_agent, |el| {
+                    let display_name = entry.display_name.clone();
                     el.child(
                         Button::new(SharedString::from(format!("uninstall-{id}")))
                             .ghost()
                             .icon(named_icon(gpui_kit::assets::IconName::Trash))
                             .label(t("卸载"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                match uninstall(&id, &drivers_dir()) {
-                                    Ok(()) => {
-                                        this.message =
-                                            Some(tr("已卸载驱动 {id}", &[("id", &id)]));
-                                        this.reload();
-                                        window.push_notification(
-                                            Notification::success(t("已卸载驱动")),
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    }
-                                    Err(err) => {
-                                        window.push_notification(
-                                            Notification::error(tr(
-                                                "卸载失败：{message}",
-                                                &[("message", &err.to_string())],
-                                            )),
-                                            cx,
-                                        );
-                                    }
-                                }
+                            .on_click(cx.listener(move |_this, _, window, cx| {
+                                let form = cx.entity();
+                                let id = id.clone();
+                                let display_name = display_name.clone();
+                                window.open_alert_dialog(cx, move |alert, _, _| {
+                                    let form = form.clone();
+                                    let id = id.clone();
+                                    alert
+                                        .title(tr(
+                                            "卸载驱动「{name}」？",
+                                            &[("name", &display_name)],
+                                        ))
+                                        .description(t(
+                                            "将删除本地 Agent 驱动文件；使用该驱动的连接需重连或重启后生效。",
+                                        ))
+                                        .confirm()
+                                        .button_props(
+                                            DialogButtonProps::default()
+                                                .ok_text(t("卸载"))
+                                                .ok_variant(ButtonVariant::Danger)
+                                                .cancel_text(t("取消")),
+                                        )
+                                        .on_ok(move |_, window, app| {
+                                            let id = id.clone();
+                                            form.update(app, |this, cx| {
+                                                match uninstall(&id, &drivers_dir()) {
+                                                    Ok(()) => {
+                                                        this.message = Some(tr(
+                                                            "已卸载驱动 {id}",
+                                                            &[("id", &id)],
+                                                        ));
+                                                        this.reload();
+                                                        window.push_notification(
+                                                            Notification::success(t("已卸载驱动")),
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                    Err(err) => {
+                                                        window.push_notification(
+                                                            Notification::error(tr(
+                                                                "卸载失败：{message}",
+                                                                &[("message", &err.to_string())],
+                                                            )),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                            true
+                                        })
+                                });
                             })),
                     )
                 })

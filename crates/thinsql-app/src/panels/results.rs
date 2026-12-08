@@ -63,10 +63,11 @@ impl ResultDelegate {
         }
     }
 
-    fn load(&mut self, result: Option<Arc<QueryResult>>) {
+    fn load(&mut self, result: Option<Arc<QueryResult>>, can_page: bool, running: bool) {
         self.selected_rows.clear();
         self.selection_anchor = None;
         self.summary = match result.as_ref() {
+            None if running => t("正在执行…").into(),
             None => t("尚无结果").into(),
             Some(result) => match result.affected_rows {
                 Some(affected) => tr(
@@ -77,7 +78,13 @@ impl ResultDelegate {
                     ],
                 ),
                 None => {
-                    let more = if result.has_more { t("（还有更多）") } else { "" };
+                    let more = if !result.has_more {
+                        ""
+                    } else if can_page {
+                        t("（还有更多）")
+                    } else {
+                        t("（已截断到一页）")
+                    };
                     tr(
                         "{n} 行{more} · {ms}ms",
                         &[
@@ -223,6 +230,7 @@ impl TableDelegate for ResultDelegate {
                 cx.notify();
             }),
         );
+        // 选中优先用选中底色；待提交状态靠手柄列 glyph（+/~/×）表达，避免二次 .bg 盖掉
         if selected {
             row = row.bg(cx.theme().primary.opacity(0.18));
         } else {
@@ -296,8 +304,24 @@ impl TableDelegate for ResultDelegate {
         };
 
         if col_ix == 0 {
-            // 加宽行手柄：显示行号，整格可右键
-            let label = (row_ix + 1).to_string();
+            // 加宽行手柄：行号 + 待提交标记（选中时仍保留，不单靠颜色）
+            let mark = match self.pending_kind_for_row(row_ix, cx) {
+                Some(RowPendingKind::Inserted) => "+",
+                Some(RowPendingKind::Modified) => "~",
+                Some(RowPendingKind::Deleted) => "×",
+                None => "",
+            };
+            let label = if mark.is_empty() {
+                (row_ix + 1).to_string()
+            } else {
+                format!("{mark}{}", row_ix + 1)
+            };
+            let mark_color = match self.pending_kind_for_row(row_ix, cx) {
+                Some(RowPendingKind::Inserted) => cx.theme().success,
+                Some(RowPendingKind::Modified) => cx.theme().warning,
+                Some(RowPendingKind::Deleted) => cx.theme().danger,
+                None => cx.theme().muted_foreground,
+            };
             return with_menu(
                 div()
                     .px_1()
@@ -307,7 +331,7 @@ impl TableDelegate for ResultDelegate {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(mark_color)
                     .child(label),
             )
             .into_any_element();
@@ -387,6 +411,7 @@ pub struct ResultsView {
     table: Entity<TableState<ResultDelegate>>,
     loaded_rev: u64,
     loaded_pending: usize,
+    loaded_running: bool,
     /// 双击事件里没有 window，先记下请求，等下一次 render 再处理
     edit_request: Option<(usize, usize)>,
     editing: Option<EditTarget>,
@@ -476,6 +501,7 @@ impl ResultsView {
             table,
             loaded_rev: 0,
             loaded_pending: 0,
+            loaded_running: false,
             edit_request: None,
             editing: None,
             suppress_cell_blur: false,
@@ -487,27 +513,36 @@ impl ResultsView {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let (rev, result, pending) = {
+        let (rev, result, pending, can_page, running) = {
             let state = self.state.read(cx);
             let Some(tab) = state.tab(self.tab) else {
                 return;
             };
-            (tab.result_rev, tab.result.clone(), tab.pending_changes.len())
+            (
+                tab.result_rev,
+                tab.result.clone(),
+                tab.pending_changes.len(),
+                tab.is_table_tab(),
+                tab.is_running(),
+            )
         };
-        if rev == self.loaded_rev && pending == self.loaded_pending {
+        // 运行态变化也要刷新摘要（清空结果后显示「正在执行…」）
+        let running_changed = running != self.loaded_running;
+        if rev == self.loaded_rev && pending == self.loaded_pending && !running_changed {
             return;
         }
         let result_changed = rev != self.loaded_rev;
         self.loaded_rev = rev;
         self.loaded_pending = pending;
+        self.loaded_running = running;
         if result_changed {
             self.editing = None;
         }
         let editing_cell = self.editing.as_ref().map(|t| (t.row, t.col));
         let cell_input = editing_cell.map(|_| self.cell_input.clone());
         self.table.update(cx, |table, cx| {
-            if result_changed {
-                table.delegate_mut().load(result);
+            if result_changed || running_changed {
+                table.delegate_mut().load(result, can_page, running);
             }
             let delegate = table.delegate_mut();
             delegate.editing_cell = editing_cell;
@@ -978,7 +1013,7 @@ impl Render for ResultsView {
                             .text_color(theme.muted_foreground)
                             .child(summary),
                     )
-                    .when(has_more, |bar| {
+                    .when(has_more && is_table_tab, |bar| {
                         let state = self.state.clone();
                         let tab = self.tab;
                         bar.child(

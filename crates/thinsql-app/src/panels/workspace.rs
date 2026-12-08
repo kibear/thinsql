@@ -751,6 +751,14 @@ impl WorkspacePanel {
     }
 
     fn execute_tab(&mut self, id: TabId, all: bool, cx: &mut Context<Self>) {
+        if self
+            .state
+            .read(cx)
+            .tab(id)
+            .is_some_and(|tab| tab.is_running())
+        {
+            return;
+        }
         let Some(view) = self.views.get(&id) else {
             return;
         };
@@ -1041,6 +1049,7 @@ impl WorkspacePanel {
             read_only,
             status,
             show_results,
+            is_running,
             is_object_tab,
             object_pane,
             editor_layout,
@@ -1052,6 +1061,7 @@ impl WorkspacePanel {
             let conn = tab
                 .and_then(|t| t.conn_id.as_deref())
                 .and_then(|c| state.entry(c));
+            let is_running = tab.is_some_and(|t| t.is_running());
             let show_results = tab.is_some_and(|t| {
                 t.result.is_some()
                     || t.is_running()
@@ -1070,6 +1080,7 @@ impl WorkspacePanel {
                 conn.map(|c| c.cfg.read_only).unwrap_or(false),
                 tab.map(|t| t.status.clone()).unwrap_or_default(),
                 show_results,
+                is_running,
                 tab.is_some_and(|t| t.is_object_tab()),
                 tab.map(|t| t.object_pane).unwrap_or_default(),
                 tab.map(|t| t.editor_layout).unwrap_or_default(),
@@ -1319,18 +1330,22 @@ impl WorkspacePanel {
                     .primary()
                     .icon(IconName::Play)
                     .label(t("执行"))
+                    .loading(is_running)
+                    .disabled(is_running)
                     .on_click(cx.listener(move |this, _, _, cx| this.execute_tab(id, false, cx))),
             )
             .child(
                 Button::new(("run-all", id))
                     .icon(IconName::Play)
                     .label(t("执行所有"))
+                    .disabled(is_running)
                     .on_click(cx.listener(move |this, _, _, cx| this.execute_tab(id, true, cx))),
             )
             .child(
                 Button::new(("cancel", id))
                     .icon(IconName::CircleX)
                     .label(t("取消"))
+                    .disabled(!is_running)
                     .on_click(cx.listener(move |this, _, _, cx| this.cancel_tab(id, cx))),
             )
             .child(

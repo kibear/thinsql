@@ -1707,6 +1707,9 @@ impl AppState {
         if sql.trim().is_empty() {
             return;
         }
+        if self.tab(tab_id).is_some_and(|tab| tab.is_running()) {
+            return;
+        }
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.statements.clear();
             tab.summary_mode = false;
@@ -1734,6 +1737,9 @@ impl AppState {
 
     /// 执行所有：切分语句后逐条下发，遇错停止。
     pub fn execute_all(&mut self, tab_id: TabId, sql: String) {
+        if self.tab(tab_id).is_some_and(|tab| tab.is_running()) {
+            return;
+        }
         let mut statements = split_statements(&sql);
         if statements.is_empty() {
             self.set_tab_status(tab_id, t("没有可执行的语句").into());
@@ -1799,7 +1805,7 @@ impl AppState {
         }
     }
 
-    /// 加载下一页。只有在"还有更多"时才发请求。
+    /// 加载下一页。只有表预览在"还有更多"时才发请求；任意 SQL 不做伪分页。
     pub fn load_more(&mut self, tab_id: TabId) {
         let Some(req) = self.tab(tab_id).and_then(|t| t.last_query.clone()) else {
             self.set_tab_status(tab_id, t("没有可继续加载的结果").into());
@@ -1822,13 +1828,27 @@ impl AppState {
             self.set_tab_status(tab_id, t("多语句执行的结果不支持继续加载").into());
             return;
         }
+        let is_table = self
+            .tab(tab_id)
+            .map(|tab| tab.is_table_tab())
+            .unwrap_or(false);
+        if !is_table {
+            self.set_tab_status(tab_id, t("手写查询不支持继续加载，请缩小结果或加 LIMIT").into());
+            return;
+        }
+        let Some((kind, table, filter, order)) = self.table_preview_parts(tab_id) else {
+            self.set_tab_status(tab_id, t("请先连接一个数据库").into());
+            return;
+        };
+        let page = req.page.next();
+        let sql = Self::build_table_preview_sql(kind, &table, page, &filter, order.as_ref());
         self.send_query(
             tab_id,
             QueryRequest {
-                sql: req.sql,
-                page: req.page.next(),
+                sql,
+                page,
                 append: true,
-                table: req.table,
+                table: Some(table),
                 statement: None,
             },
         );
@@ -2791,6 +2811,7 @@ impl AppState {
 
     /// 取消是连接级的：会话工作线程此刻正阻塞在查询里，
     /// 只能请求它放弃当前语句。执行所有时剩余语句一并跳过。
+    /// 若标签仍在等待连接后自动预览，则取消等待，连上后不再自动执行。
     pub fn cancel(&mut self, tab_id: TabId) {
         let conn_id = self.tab(tab_id).and_then(|t| t.conn_id.clone());
         let Some(conn_id) = conn_id else {
@@ -2802,6 +2823,12 @@ impl AppState {
             }
         }
         if let Some(tab) = self.tab_mut(tab_id) {
+            if tab.waiting_connect {
+                tab.waiting_connect = false;
+                tab.last_query = None;
+                tab.status = t("已取消").into();
+                return;
+            }
             tab.queue.clear();
             for log in tab.statements.iter_mut() {
                 if matches!(log.status, StatementStatus::Pending) {
@@ -4284,13 +4311,104 @@ mod tests {
         let id = state.open_table_tab("c1", TableRef::new(Some("db".into()), "users"));
         let tab = state.tab(id).expect("标签存在");
         assert!(
-            tab.initial_sql.contains("LIMIT 100"),
-            "应使用设置页大小，实际: {}",
+            tab.initial_sql.contains("LIMIT 101"),
+            "LIMIT 应为 probe_limit(页大小+1)，实际: {}",
             tab.initial_sql
         );
         assert_eq!(
             tab.last_query.as_ref().map(|q| q.page.limit),
             Some(100)
+        );
+    }
+
+    #[test]
+    fn load_more_rebuilds_table_preview_sql_with_next_offset() {
+        let table = TableRef::new(Some("db".into()), "users");
+        let next = Page::with_limit(50).next();
+        let sql = AppState::build_table_preview_sql(
+            DriverKind::MySql,
+            &table,
+            next,
+            "",
+            None,
+        );
+        assert_eq!(
+            sql,
+            "SELECT * FROM `db`.`users` LIMIT 51 OFFSET 50",
+            "表预览下一页必须重建带 next offset 与 probe_limit 的 SQL"
+        );
+    }
+
+    #[test]
+    fn execute_ignored_while_already_running() {
+        let mut state = test_state(vec![conn("c1")]);
+        let tab = add_tab(&mut state, "c1");
+        state.tab_mut(tab).expect("标签存在").query_in_flight = true;
+        state.tab_mut(tab).expect("标签存在").status = "旧状态".into();
+        state.execute(tab, "SELECT 1".into());
+        assert_eq!(
+            state.tab(tab).expect("标签存在").status,
+            "旧状态",
+            "已在执行中时不应再次提交"
+        );
+    }
+
+    #[test]
+    fn cancel_clears_waiting_connect_so_auto_preview_does_not_run() {
+        let mut state = test_state(vec![conn("c1")]);
+        let tab = add_tab(&mut state, "c1");
+        {
+            let t = state.tab_mut(tab).expect("标签存在");
+            t.waiting_connect = true;
+            t.last_query = Some(super::QueryRequest {
+                sql: "SELECT 1".into(),
+                page: Page::first(),
+                append: false,
+                table: Some(TableRef::new(Some("db".into()), "users")),
+                statement: None,
+            });
+        }
+        state.cancel(tab);
+        let tab = state.tab(tab).expect("标签存在");
+        assert!(!tab.waiting_connect, "取消后不应再等待连接自动执行");
+        assert!(tab.last_query.is_none(), "取消等待时应丢掉待发预览");
+        assert!(
+            tab.status.contains("取消"),
+            "状态应提示已取消，实际: {}",
+            tab.status
+        );
+    }
+
+    #[test]
+    fn load_more_rejects_non_table_tab() {
+        let mut state = test_state(vec![conn("c1")]);
+        let tab = add_tab(&mut state, "c1");
+        {
+            let t = state.tab_mut(tab).expect("标签存在");
+            t.result = Some(Arc::new(QueryResult {
+                columns: Vec::new(),
+                rows: vec![vec![Value::Int(1)]],
+                elapsed: Duration::ZERO,
+                affected_rows: None,
+                has_more: true,
+            }));
+            t.last_query = Some(super::QueryRequest {
+                sql: "SELECT * FROM users".into(),
+                page: Page::with_limit(50),
+                append: false,
+                table: None,
+                statement: None,
+            });
+        }
+        state.load_more(tab);
+        let status = &state.tab(tab).expect("标签存在").status;
+        assert!(
+            status.contains("手写查询") || status.contains("不支持继续加载"),
+            "非表标签应拒绝加载更多，实际: {status}"
+        );
+        assert!(
+            !state.tab(tab).expect("标签存在").query_in_flight,
+            "拒绝后不应进入执行中"
         );
     }
 

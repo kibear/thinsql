@@ -420,6 +420,7 @@ impl SidebarPanel {
             let workspace = self.workspace.clone();
             let menu_state = self.state.clone();
             let menu_id = id.clone();
+            let menu_name = name.clone();
 
             list = list.child(
                 div()
@@ -444,10 +445,11 @@ impl SidebarPanel {
                         });
                     })
                     .context_menu(move |menu, _, _| {
-                        let state = menu_state.clone();
                         let rename_state = menu_state.clone();
-                        let id = menu_id.clone();
+                        let delete_state = menu_state.clone();
                         let rename_id = menu_id.clone();
+                        let delete_id = menu_id.clone();
+                        let delete_name = menu_name.clone();
                         menu.item(PopupMenuItem::new(t("重命名")).on_click(
                             move |_, window, app| {
                                 crate::panels::save_query_dialog::open_rename_saved_query_dialog(
@@ -458,13 +460,17 @@ impl SidebarPanel {
                                 );
                             },
                         ))
-                        .item(PopupMenuItem::new(t("删除")).on_click(move |_, _, app| {
-                            let id = id.clone();
-                            state.update(app, |s, cx| {
-                                s.delete_saved_query(&id);
-                                cx.notify();
-                            });
-                        }))
+                        .item(PopupMenuItem::new(t("删除")).on_click(
+                            move |_, window, app| {
+                                open_delete_saved_query_dialog(
+                                    delete_state.clone(),
+                                    delete_id.clone(),
+                                    delete_name.clone(),
+                                    window,
+                                    app,
+                                );
+                            },
+                        ))
                     }),
             );
         }
@@ -1001,6 +1007,37 @@ fn build_context_menu(
             menu
         }
     }
+}
+
+fn open_delete_saved_query_dialog(
+    state: Entity<AppState>,
+    id: String,
+    name: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let state = state.clone();
+        let id = id.clone();
+        alert
+            .title(tr("删除保存的查询「{name}」？", &[("name", &name)]))
+            .description(t("删除后无法撤销。"))
+            .confirm()
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(t("删除"))
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text(t("取消")),
+            )
+            .on_ok(move |_, _, app| {
+                let id = id.clone();
+                state.update(app, |s, cx| {
+                    s.delete_saved_query(&id);
+                    cx.notify();
+                });
+                true
+            })
+    });
 }
 
 #[derive(Clone, Copy)]
