@@ -3,6 +3,9 @@
 //! 所有改动先在 AppState 里暂存成 StructureChange，底部预览由驱动的
 //! ALTER 生成器提供；真正执行仍走会话线程，与预览共用同一份 SQL。
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -20,8 +23,12 @@ use thinsql_core::{
     common_charsets, common_collations, common_column_types, default_column_type,
     default_length_for_type, type_allows_auto_increment, type_uses_charset, type_uses_length,
 };
-use thinsql_core::model::{ColumnSpec, DriverKind, FkOp, IndexMeta};
+use thinsql_core::model::{
+    ColumnOp, ColumnSpec, DriverKind, FkOp, ForeignKeyMeta, IndexColumn, IndexKind, IndexMeta,
+    IndexOp, IndexOrder,
+};
 
+use crate::actions::{self, StructureCancelForm, StructureDeleteSelected};
 use crate::i18n::{t, tr};
 use crate::panels::editor::{create_sql_viewer, set_editor_sql};
 use crate::state::{AppState, TabId};
@@ -69,11 +76,250 @@ fn has_duplicate_column(columns: &[String]) -> bool {
         .any(|(ix, column)| columns[..ix].contains(column))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetaPending {
+    None,
+    Added,
+    Modified,
+}
+
+impl MetaPending {
+    fn mark(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Added => "+",
+            Self::Modified => "~",
+        }
+    }
+
+    fn label_suffix(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Added => Some("待添加"),
+            Self::Modified => Some("待修改"),
+        }
+    }
+}
+
+/// 将 Drop(已加载名) 当作 replace_slots，依次消耗到 Create 上。
+fn assign_create_pendings(replace_slots: usize, create_count: usize) -> Vec<MetaPending> {
+    let mut slots = replace_slots;
+    (0..create_count)
+        .map(|_| {
+            if slots > 0 {
+                slots -= 1;
+                MetaPending::Modified
+            } else {
+                MetaPending::Added
+            }
+        })
+        .collect()
+}
+
+fn merge_index_rows(
+    loaded: &[IndexMeta],
+    ops: &[IndexOp],
+) -> Vec<(IndexMeta, MetaPending)> {
+    let loaded_names: Vec<&str> = loaded.iter().map(|i| i.name.as_str()).collect();
+    let replace_slots = ops
+        .iter()
+        .filter(|op| matches!(op, IndexOp::Drop { name } if loaded_names.contains(&name.as_str())))
+        .count();
+    let creates: Vec<&IndexOp> = ops
+        .iter()
+        .filter(|op| matches!(op, IndexOp::Create { .. }))
+        .collect();
+    let pendings = assign_create_pendings(replace_slots, creates.len());
+
+    let mut list: Vec<(IndexMeta, MetaPending)> = loaded
+        .iter()
+        .filter(|idx| {
+            !ops
+                .iter()
+                .any(|op| matches!(op, IndexOp::Drop { name } if name == &idx.name))
+        })
+        .cloned()
+        .map(|idx| (idx, MetaPending::None))
+        .collect();
+    for (op, pending) in creates.into_iter().zip(pendings) {
+        if let IndexOp::Create {
+            name,
+            columns,
+            kind,
+            method,
+            comment,
+        } = op
+        {
+            list.push((
+                IndexMeta {
+                    name: name.clone(),
+                    columns: columns.clone(),
+                    kind: *kind,
+                    method: method.clone(),
+                    comment: comment.clone(),
+                },
+                pending,
+            ));
+        }
+    }
+    list
+}
+
+fn index_kind_label(kind: IndexKind) -> &'static str {
+    match kind {
+        IndexKind::Primary => "PRIMARY",
+        IndexKind::Unique => "UNIQUE",
+        IndexKind::Index => "INDEX",
+        IndexKind::Fulltext => "FULLTEXT",
+    }
+}
+
+fn format_index_columns(columns: &[IndexColumn]) -> String {
+    columns
+        .iter()
+        .map(|c| match c.order {
+            IndexOrder::Asc => format!("{} ASC", c.name),
+            IndexOrder::Desc => format!("{} DESC", c.name),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn index_kind_options(driver: DriverKind) -> Vec<String> {
+    let mut opts = vec!["INDEX".into(), "UNIQUE".into()];
+    if driver == DriverKind::MySql {
+        opts.push("FULLTEXT".into());
+    }
+    opts
+}
+
+fn index_method_options(driver: DriverKind) -> Vec<String> {
+    match driver {
+        DriverKind::MySql => vec![String::new(), "BTREE".into(), "HASH".into()],
+        DriverKind::Postgres => vec![
+            String::new(),
+            "btree".into(),
+            "hash".into(),
+            "gist".into(),
+            "gin".into(),
+            "brin".into(),
+        ],
+        DriverKind::Oracle => Vec::new(),
+    }
+}
+
+fn parse_index_kind(label: &str) -> IndexKind {
+    match label {
+        "PRIMARY" => IndexKind::Primary,
+        "UNIQUE" => IndexKind::Unique,
+        "FULLTEXT" => IndexKind::Fulltext,
+        _ => IndexKind::Index,
+    }
+}
+
+fn parse_index_order(label: &str) -> IndexOrder {
+    if label.eq_ignore_ascii_case("DESC") {
+        IndexOrder::Desc
+    } else {
+        IndexOrder::Asc
+    }
+}
+
+fn merge_fk_rows(
+    loaded: &[ForeignKeyMeta],
+    ops: &[FkOp],
+) -> Vec<(ForeignKeyMeta, MetaPending)> {
+    let loaded_names: Vec<&str> = loaded.iter().map(|i| i.name.as_str()).collect();
+    let replace_slots = ops
+        .iter()
+        .filter(|op| matches!(op, FkOp::Drop { name } if loaded_names.contains(&name.as_str())))
+        .count();
+    let creates: Vec<&FkOp> = ops
+        .iter()
+        .filter(|op| matches!(op, FkOp::Create { .. }))
+        .collect();
+    let pendings = assign_create_pendings(replace_slots, creates.len());
+
+    let mut list: Vec<(ForeignKeyMeta, MetaPending)> = loaded
+        .iter()
+        .filter(|fk| {
+            !ops
+                .iter()
+                .any(|op| matches!(op, FkOp::Drop { name } if name == &fk.name))
+        })
+        .cloned()
+        .map(|fk| (fk, MetaPending::None))
+        .collect();
+    for (op, pending) in creates.into_iter().zip(pendings) {
+        if let FkOp::Create {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+        } = op
+        {
+            list.push((
+                ForeignKeyMeta {
+                    name: name.clone(),
+                    columns: columns.clone(),
+                    ref_table: ref_table.clone(),
+                    ref_columns: ref_columns.clone(),
+                },
+                pending,
+            ));
+        }
+    }
+    list
+}
+
+fn column_row_pendings(
+    specs: &[ColumnSpec],
+    originals: &[Option<String>],
+    ops: &[ColumnOp],
+) -> Vec<MetaPending> {
+    specs
+        .iter()
+        .enumerate()
+        .map(|(ix, spec)| {
+            let original = originals.get(ix).and_then(|o| o.as_deref());
+            match original {
+                None => MetaPending::Added,
+                Some(old_name) => {
+                    let altered = ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            ColumnOp::Alter { old_name: n, column, .. }
+                                if n == old_name || column.name == spec.name
+                        )
+                    });
+                    if altered {
+                        MetaPending::Modified
+                    } else {
+                        MetaPending::None
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// 仅画 pending 底色。选中态由 DataTable 自己处理；
+/// 不可在 `render_tr` 里 `read` TableState（会与正在进行的 update 重入 panic）。
+fn pending_row_bg(pending: MetaPending, cx: &App) -> Option<Hsla> {
+    match pending {
+        MetaPending::None => None,
+        MetaPending::Added => Some(cx.theme().success.opacity(0.12)),
+        MetaPending::Modified => Some(cx.theme().warning.opacity(0.12)),
+    }
+}
+
 /// 列网格代理：只负责展示工作副本，编辑仍由 StructureView 的输入条完成。
 struct StructureDelegate {
     state: Entity<AppState>,
     tab: TabId,
     specs: Vec<ColumnSpec>,
+    pendings: Vec<MetaPending>,
+    column_edit_from_menu: Rc<Cell<Option<usize>>>,
 }
 
 impl TableDelegate for StructureDelegate {
@@ -113,7 +359,13 @@ impl TableDelegate for StructureDelegate {
     ) -> PopupMenu {
         let state = self.state.clone();
         let tab = self.tab;
-        menu.item(
+        let edit_signal = self.column_edit_from_menu.clone();
+        let edit_state = state.clone();
+        menu.item(PopupMenuItem::new(t("编辑列")).on_click(move |_, _, app| {
+            edit_signal.set(Some(row_ix));
+            edit_state.update(app, |_, cx| cx.notify());
+        }))
+        .item(
             PopupMenuItem::new(t("删除列")).on_click(move |_, _, app| {
                 state.update(app, |state, cx| {
                     state.structure_remove_column(tab, row_ix);
@@ -123,18 +375,40 @@ impl TableDelegate for StructureDelegate {
         )
     }
 
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let pending = self.pendings.get(row_ix).copied().unwrap_or(MetaPending::None);
+        let mut row = div().id(("row", row_ix));
+        if let Some(bg) = pending_row_bg(pending, cx) {
+            row = row.bg(bg);
+        }
+        row
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let pending = self.pendings.get(row_ix).copied().unwrap_or(MetaPending::None);
         let text = self
             .specs
             .get(row_ix)
             .map(|spec| match col_ix {
-                0 => (row_ix + 1).to_string(),
+                0 => {
+                    let mark = pending.mark();
+                    if mark.is_empty() {
+                        (row_ix + 1).to_string()
+                    } else {
+                        format!("{mark}{}", row_ix + 1)
+                    }
+                }
                 1 => spec.name.clone(),
                 2 => spec.data_type.clone(),
                 3 => spec.length.clone().unwrap_or_default(),
@@ -147,14 +421,243 @@ impl TableDelegate for StructureDelegate {
                 _ => if spec.auto_increment { "YES".into() } else { "NO".into() },
             })
             .unwrap_or_default();
+        let mut cell = div().px_2().min_w_0().child(text);
+        if col_ix == 0 && pending != MetaPending::None {
+            let color = match pending {
+                MetaPending::Added => cx.theme().success,
+                MetaPending::Modified => cx.theme().warning,
+                MetaPending::None => cx.theme().muted_foreground,
+            };
+            cell = cell.text_color(color);
+        }
+        cell
+    }
+}
+
+struct IndexDelegate {
+    state: Entity<AppState>,
+    rows: Vec<(IndexMeta, MetaPending)>,
+    edit_from_menu: Rc<Cell<Option<usize>>>,
+    delete_from_menu: Rc<Cell<Option<String>>>,
+}
+
+impl TableDelegate for IndexDelegate {
+    fn columns_count(&self, _: &App) -> usize {
+        5
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        let (id, name, width) = match col_ix {
+            0 => ("name", t("Name"), px(160.)),
+            1 => ("columns", t("Columns"), px(220.)),
+            2 => ("type", t("Type"), px(100.)),
+            3 => ("method", t("Method"), px(100.)),
+            _ => ("comment", t("Comment"), px(160.)),
+        };
+        Column::new(id, name).width(width).resizable(true)
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let Some((index, _)) = self.rows.get(row_ix).cloned() else {
+            return menu;
+        };
+        if index.kind == IndexKind::Primary {
+            return menu.item(PopupMenuItem::new(t("主键索引不可编辑")));
+        }
+        let edit = self.edit_from_menu.clone();
+        let delete = self.delete_from_menu.clone();
+        let notify = self.state.clone();
+        let drop_name = index.name.clone();
+        let notify_delete = notify.clone();
+        menu.item(PopupMenuItem::new(t("编辑索引")).on_click(move |_, _, app| {
+            edit.set(Some(row_ix));
+            notify.update(app, |_, cx| cx.notify());
+        }))
+        .item(PopupMenuItem::new(t("删除索引")).on_click(move |_, _, app| {
+            delete.set(Some(drop_name.clone()));
+            notify_delete.update(app, |_, cx| cx.notify());
+        }))
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let pending = self
+            .rows
+            .get(row_ix)
+            .map(|(_, p)| *p)
+            .unwrap_or(MetaPending::None);
+        let mut row = div().id(("index-row", row_ix));
+        if let Some(bg) = pending_row_bg(pending, cx) {
+            row = row.bg(bg);
+        }
+        row
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let text = self
+            .rows
+            .get(row_ix)
+            .map(|(index, pending)| match col_ix {
+                0 => {
+                    let mark = pending.mark();
+                    let name = if index.name.is_empty() {
+                        t("（自动命名）").to_string()
+                    } else {
+                        index.name.clone()
+                    };
+                    if mark.is_empty() {
+                        name
+                    } else {
+                        format!("{mark}{name}")
+                    }
+                }
+                1 => format_index_columns(&index.columns),
+                2 => {
+                    let kind = t(index_kind_label(index.kind)).to_string();
+                    match pending.label_suffix() {
+                        Some(suffix) => format!("{} · {}", kind, t(suffix)),
+                        None => kind,
+                    }
+                }
+                3 => index.method.clone().unwrap_or_default(),
+                _ => index.comment.clone().unwrap_or_default(),
+            })
+            .unwrap_or_default();
         div().px_2().min_w_0().child(text)
     }
 }
 
-/// 索引字段选择行。`id` 是稳定身份，删除中间行不会改变其他行的 ElementId。
+struct FkDelegate {
+    state: Entity<AppState>,
+    rows: Vec<(ForeignKeyMeta, MetaPending)>,
+    edit_from_menu: Rc<Cell<Option<usize>>>,
+    delete_from_menu: Rc<Cell<Option<String>>>,
+}
+
+impl TableDelegate for FkDelegate {
+    fn columns_count(&self, _: &App) -> usize {
+        3
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        let (id, name, width) = match col_ix {
+            0 => ("name", t("Name"), px(180.)),
+            1 => ("columns", t("Columns"), px(200.)),
+            _ => ("refs", t("References"), px(240.)),
+        };
+        Column::new(id, name).width(width).resizable(true)
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let Some((fk, _)) = self.rows.get(row_ix).cloned() else {
+            return menu;
+        };
+        let edit = self.edit_from_menu.clone();
+        let delete = self.delete_from_menu.clone();
+        let notify = self.state.clone();
+        let drop_name = fk.name.clone();
+        let notify_delete = notify.clone();
+        menu.item(PopupMenuItem::new(t("编辑外键")).on_click(move |_, _, app| {
+            edit.set(Some(row_ix));
+            notify.update(app, |_, cx| cx.notify());
+        }))
+        .item(PopupMenuItem::new(t("删除外键")).on_click(move |_, _, app| {
+            delete.set(Some(drop_name.clone()));
+            notify_delete.update(app, |_, cx| cx.notify());
+        }))
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let pending = self
+            .rows
+            .get(row_ix)
+            .map(|(_, p)| *p)
+            .unwrap_or(MetaPending::None);
+        let mut row = div().id(("fk-row", row_ix));
+        if let Some(bg) = pending_row_bg(pending, cx) {
+            row = row.bg(bg);
+        }
+        row
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let text = self
+            .rows
+            .get(row_ix)
+            .map(|(fk, pending)| match col_ix {
+                0 => {
+                    let mark = pending.mark();
+                    let name = if fk.name.is_empty() {
+                        t("（自动命名）").to_string()
+                    } else {
+                        fk.name.clone()
+                    };
+                    if mark.is_empty() {
+                        name
+                    } else {
+                        format!("{mark}{name}")
+                    }
+                }
+                1 => fk.columns.join(", "),
+                _ => {
+                    let refs = format!("{}({})", fk.ref_table, fk.ref_columns.join(", "));
+                    match pending.label_suffix() {
+                        Some(suffix) => format!("{} · {}", refs, t(suffix)),
+                        None => refs,
+                    }
+                }
+            })
+            .unwrap_or_default();
+        div().px_2().min_w_0().child(text)
+    }
+}
+
+/// 索引/外键字段选择行。`id` 是稳定身份；索引行额外带排序方向。
 struct IndexColumnField {
     id: u64,
     select: Entity<SelectState<Vec<String>>>,
+    order: Entity<SelectState<Vec<String>>>,
 }
 
 pub struct StructureView {
@@ -162,6 +665,8 @@ pub struct StructureView {
     tab: TabId,
     section: Section,
     table: Entity<TableState<StructureDelegate>>,
+    index_table: Entity<TableState<IndexDelegate>>,
+    fk_table: Entity<TableState<FkDelegate>>,
     /// DDL 只读查看器（SQL 语法高亮）。
     ddl_editor: Entity<EditorState>,
     loaded_rev: u64,
@@ -186,19 +691,34 @@ pub struct StructureView {
     primary_key: bool,
     auto_increment: bool,
     index_name: Entity<InputState>,
+    index_kind_select: Entity<SelectState<Vec<String>>>,
+    index_method_select: Entity<SelectState<Vec<String>>>,
+    index_comment: Entity<InputState>,
     index_columns: Vec<IndexColumnField>,
     next_index_field_id: u64,
     index_column_options: Vec<String>,
-    index_unique: bool,
     show_index_form: bool,
     /// None = 新建；Some(name) = 打开已有/未提交索引（真实名，可为空串）
     index_open_name: Option<String>,
     selected_index: Option<usize>,
+    /// 双击索引行后，等有 window 再打开表单。
+    index_edit_request: bool,
     show_fk_form: bool,
+    /// None = 新建；Some(name) = 打开已有/未提交外键
+    fk_open_name: Option<String>,
+    selected_fk: Option<usize>,
+    /// 双击外键行后，等有 window 再打开表单。
+    fk_edit_request: bool,
     fk_name: Entity<InputState>,
-    fk_columns: Entity<InputState>,
+    fk_local_columns: Vec<IndexColumnField>,
+    next_fk_field_id: u64,
     fk_ref_table: Entity<InputState>,
     fk_ref_columns: Entity<InputState>,
+    column_edit_from_menu: Rc<Cell<Option<usize>>>,
+    index_edit_from_menu: Rc<Cell<Option<usize>>>,
+    index_delete_from_menu: Rc<Cell<Option<String>>>,
+    fk_edit_from_menu: Rc<Cell<Option<usize>>>,
+    fk_delete_from_menu: Rc<Cell<Option<String>>>,
     show_preview: bool,
     _subs: Vec<Subscription>,
 }
@@ -210,17 +730,56 @@ impl StructureView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let column_edit_from_menu = Rc::new(Cell::new(None));
+        let index_edit_from_menu = Rc::new(Cell::new(None));
+        let index_delete_from_menu = Rc::new(Cell::new(None));
+        let fk_edit_from_menu = Rc::new(Cell::new(None));
+        let fk_delete_from_menu = Rc::new(Cell::new(None));
         let table = cx.new(|cx| {
             TableState::new(
                 StructureDelegate {
                     state: state.clone(),
                     tab,
                     specs: Vec::new(),
+                    pendings: Vec::new(),
+                    column_edit_from_menu: column_edit_from_menu.clone(),
                 },
                 window,
                 cx,
             )
             .cell_selectable(true)
+            // 自带窄 row header 会在自定义序号列左侧留空；关掉后序号贴左边
+            .row_header(false)
+        });
+        let index_table = cx.new(|cx| {
+            TableState::new(
+                IndexDelegate {
+                    state: state.clone(),
+                    rows: Vec::new(),
+                    edit_from_menu: index_edit_from_menu.clone(),
+                    delete_from_menu: index_delete_from_menu.clone(),
+                },
+                window,
+                cx,
+            )
+            .cell_selectable(true)
+            // 自带窄 row header 会在首列左侧留空；关掉后贴左边
+            .row_header(false)
+        });
+        let fk_table = cx.new(|cx| {
+            TableState::new(
+                FkDelegate {
+                    state: state.clone(),
+                    rows: Vec::new(),
+                    edit_from_menu: fk_edit_from_menu.clone(),
+                    delete_from_menu: fk_delete_from_menu.clone(),
+                },
+                window,
+                cx,
+            )
+            .cell_selectable(true)
+            // 自带窄 row header 会在首列左侧留空；关掉后贴左边
+            .row_header(false)
         });
         let sub_state = cx.observe(&state, |this, _, cx| {
             this.sync(cx);
@@ -237,6 +796,31 @@ impl StructureView {
             }
             _ => {}
         });
+        let sub_index_table =
+            cx.subscribe(&index_table, |this, _, event: &TableEvent, cx| match event {
+                TableEvent::SelectRow(row) | TableEvent::SelectCell(row, _) => {
+                    this.selected_index = Some(*row);
+                    cx.notify();
+                }
+                TableEvent::DoubleClickedCell(row, _) => {
+                    this.selected_index = Some(*row);
+                    this.index_edit_request = true;
+                    cx.notify();
+                }
+                _ => {}
+            });
+        let sub_fk_table = cx.subscribe(&fk_table, |this, _, event: &TableEvent, cx| match event {
+            TableEvent::SelectRow(row) | TableEvent::SelectCell(row, _) => {
+                this.selected_fk = Some(*row);
+                cx.notify();
+            }
+            TableEvent::DoubleClickedCell(row, _) => {
+                this.selected_fk = Some(*row);
+                this.fk_edit_request = true;
+                cx.notify();
+            }
+            _ => {}
+        });
 
         let type_select = cx.new(|cx| {
             SelectState::new(vec!["VARCHAR".into()], Some(IndexPath::new(0)), window, cx)
@@ -244,6 +828,16 @@ impl StructureView {
         let charset_select =
             cx.new(|cx| SelectState::new(vec![String::new()], Some(IndexPath::new(0)), window, cx));
         let collation_select =
+            cx.new(|cx| SelectState::new(vec![String::new()], Some(IndexPath::new(0)), window, cx));
+        let index_kind_select = cx.new(|cx| {
+            SelectState::new(
+                vec!["INDEX".into(), "UNIQUE".into()],
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let index_method_select =
             cx.new(|cx| SelectState::new(vec![String::new()], Some(IndexPath::new(0)), window, cx));
         let sub_type = cx.subscribe(
             &type_select,
@@ -267,6 +861,8 @@ impl StructureView {
             tab,
             section: Section::Columns,
             table,
+            index_table,
+            fk_table,
             ddl_editor: create_sql_viewer("", window, cx),
             loaded_rev: u64::MAX,
             ddl_synced: String::new(),
@@ -288,23 +884,43 @@ impl StructureView {
             primary_key: false,
             auto_increment: false,
             index_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("索引名"))),
+            index_kind_select,
+            index_method_select,
+            index_comment: cx.new(|cx| InputState::new(window, cx).placeholder(t("注释"))),
             index_columns: Vec::new(),
             next_index_field_id: 0,
             index_column_options: Vec::new(),
-            index_unique: false,
             show_fk_form: false,
+            fk_open_name: None,
+            selected_fk: None,
+            fk_edit_request: false,
             fk_name: cx.new(|cx| InputState::new(window, cx).placeholder(t("外键名"))),
-            fk_columns: cx.new(|cx| InputState::new(window, cx).placeholder(t("本表列，逗号分隔"))),
+            fk_local_columns: Vec::new(),
+            next_fk_field_id: 0,
             fk_ref_table: cx.new(|cx| InputState::new(window, cx).placeholder(t("目标表"))),
             fk_ref_columns: cx
                 .new(|cx| InputState::new(window, cx).placeholder(t("目标列，逗号分隔"))),
+            column_edit_from_menu,
+            index_edit_from_menu,
+            index_delete_from_menu,
+            fk_edit_from_menu,
+            fk_delete_from_menu,
             show_index_form: false,
             index_open_name: None,
             selected_index: None,
+            index_edit_request: false,
             show_preview: false,
-            _subs: vec![sub_state, sub_table, sub_type, sub_charset],
+            _subs: vec![
+                sub_state,
+                sub_table,
+                sub_index_table,
+                sub_fk_table,
+                sub_type,
+                sub_charset,
+            ],
         };
         this.reset_index_fields(window, cx);
+        this.reset_fk_fields(window, cx);
         this
     }
 
@@ -323,20 +939,55 @@ impl StructureView {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let (rev, specs) = {
+        let (rev, specs, originals, column_ops, indexes, fks, changes_empty) = {
             let state = self.state.read(cx);
             let Some(tab) = state.tab(self.tab) else { return };
-            (tab.structure_rev, tab.structure_specs.clone())
+            (
+                tab.structure_rev,
+                tab.structure_specs.clone(),
+                tab.structure_original_names.clone(),
+                tab.structure_changes.column_ops.clone(),
+                merge_index_rows(&tab.structure_indexes, &tab.structure_changes.index_ops),
+                merge_fk_rows(&tab.structure_fks, &tab.structure_changes.fk_ops),
+                tab.structure_changes.is_empty(),
+            )
         };
         if rev == self.loaded_rev {
             return;
         }
         self.loaded_rev = rev;
+        if changes_empty
+            && (self.editing || self.show_index_form || self.show_fk_form)
+        {
+            self.editing = false;
+            self.edit_row = None;
+            self.show_index_form = false;
+            self.index_open_name = None;
+            self.show_fk_form = false;
+            self.fk_open_name = None;
+        }
         if self.selected.is_some_and(|row| row >= specs.len()) {
             self.selected = None;
         }
+        if self.selected_index.is_some_and(|row| row >= indexes.len()) {
+            self.selected_index = None;
+        }
+        if self.selected_fk.is_some_and(|row| row >= fks.len()) {
+            self.selected_fk = None;
+        }
+        let pendings = column_row_pendings(&specs, &originals, &column_ops);
         self.table.update(cx, |table, cx| {
-            table.delegate_mut().specs = specs;
+            let delegate = table.delegate_mut();
+            delegate.specs = specs;
+            delegate.pendings = pendings;
+            table.refresh(cx);
+        });
+        self.index_table.update(cx, |table, cx| {
+            table.delegate_mut().rows = indexes;
+            table.refresh(cx);
+        });
+        self.fk_table.update(cx, |table, cx| {
+            table.delegate_mut().rows = fks;
             table.refresh(cx);
         });
     }
@@ -636,7 +1287,52 @@ impl StructureView {
         let id = self.next_index_field_id;
         self.next_index_field_id += 1;
         let select = cx.new(|cx| SelectState::new(options, None, window, cx));
-        IndexColumnField { id, select }
+        let order = cx.new(|cx| {
+            SelectState::new(
+                vec!["ASC".into(), "DESC".into()],
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        IndexColumnField { id, select, order }
+    }
+
+    fn sync_index_form_options(
+        &mut self,
+        kind: IndexKind,
+        method: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let driver = self.driver_kind(cx);
+        let kinds = index_kind_options(driver);
+        let kind_label = index_kind_label(kind);
+        // 新建不允许 PRIMARY；已有 PRIMARY 不会进表单
+        let kind_keep = if kind == IndexKind::Primary {
+            "INDEX"
+        } else {
+            kind_label
+        };
+        Self::fill_select(&self.index_kind_select, kinds, kind_keep, window, cx);
+        let methods = index_method_options(driver);
+        if methods.is_empty() {
+            Self::fill_select(
+                &self.index_method_select,
+                vec![String::new()],
+                "",
+                window,
+                cx,
+            );
+        } else {
+            Self::fill_select(
+                &self.index_method_select,
+                methods,
+                method.unwrap_or(""),
+                window,
+                cx,
+            );
+        }
     }
 
     fn reset_index_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -676,24 +1372,41 @@ impl StructureView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if index.kind == IndexKind::Primary {
+            self.state.update(cx, |state, cx| {
+                state.set_tab_status(self.tab, t("主键索引不可编辑").into());
+                cx.notify();
+            });
+            return;
+        }
         let options = self.index_column_names(cx);
         self.index_column_options = options.clone();
         self.index_name
             .update(cx, |input, cx| input.set_value(index.name.as_str(), window, cx));
-        self.index_unique = index.unique;
+        self.index_comment.update(cx, |input, cx| {
+            input.set_value(index.comment.as_deref().unwrap_or(""), window, cx);
+        });
+        self.sync_index_form_options(index.kind, index.method.as_deref(), window, cx);
         let cols = if index.columns.is_empty() {
-            vec![String::new()]
+            vec![IndexColumn::new("")]
         } else {
             index.columns.clone()
         };
         self.index_columns.clear();
         for col in cols {
             let field = self.new_index_column_field(options.clone(), window, cx);
-            let selected = options.iter().position(|item| item == &col);
+            let selected = options.iter().position(|item| item == &col.name);
             field.select.update(cx, |select, cx| {
                 if let Some(ix) = selected {
                     select.set_selected_index(Some(IndexPath::new(ix)), window, cx);
                 }
+            });
+            let order_ix = match col.order {
+                IndexOrder::Asc => 0,
+                IndexOrder::Desc => 1,
+            };
+            field.order.update(cx, |select, cx| {
+                select.set_selected_index(Some(IndexPath::new(order_ix)), window, cx);
             });
             self.index_columns.push(field);
         }
@@ -704,11 +1417,24 @@ impl StructureView {
 
     fn save_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.index_name.read(cx).value().to_string();
-        let columns: Vec<String> = self
+        let columns: Vec<IndexColumn> = self
             .index_columns
             .iter()
-            .filter_map(|field| field.select.read(cx).selected_value().cloned())
+            .filter_map(|field| {
+                let name = field.select.read(cx).selected_value()?.clone();
+                if name.trim().is_empty() {
+                    return None;
+                }
+                let order = field
+                    .order
+                    .read(cx)
+                    .selected_value()
+                    .map(|v| parse_index_order(v))
+                    .unwrap_or(IndexOrder::Asc);
+                Some(IndexColumn::with_order(name, order))
+            })
             .collect();
+        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
         if columns.is_empty() {
             self.state.update(cx, |state, cx| {
                 state.set_tab_status(self.tab, t("索引至少需要一个字段").into());
@@ -716,23 +1442,40 @@ impl StructureView {
             });
             return;
         }
-        if has_duplicate_column(&columns) {
+        if has_duplicate_column(&names) {
             self.state.update(cx, |state, cx| {
                 state.set_tab_status(self.tab, t("索引字段不能重复").into());
                 cx.notify();
             });
             return;
         }
-        let unique = self.index_unique;
+        let kind = self
+            .index_kind_select
+            .read(cx)
+            .selected_value()
+            .map(|v| parse_index_kind(v))
+            .unwrap_or(IndexKind::Index);
+        let method = Self::selected_optional(&self.index_method_select, cx);
+        let comment = {
+            let raw = self.index_comment.read(cx).value().to_string();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
         let tab = self.tab;
         let open = self.index_open_name.clone();
         self.state.update(cx, |state, cx| {
             match open.as_deref() {
                 Some(old_name) => {
-                    state.structure_update_index(tab, old_name, name, columns, unique);
+                    state.structure_update_index(
+                        tab, old_name, name, columns, kind, method, comment,
+                    );
                 }
                 None => {
-                    state.structure_add_index(tab, name, columns, unique);
+                    state.structure_add_index(tab, name, columns, kind, method, comment);
                 }
             }
             cx.notify();
@@ -755,8 +1498,10 @@ impl StructureView {
     fn close_index_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.index_name
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.index_comment
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.reset_index_fields(window, cx);
-        self.index_unique = false;
+        self.sync_index_form_options(IndexKind::Index, None, window, cx);
         self.show_index_form = false;
         self.index_open_name = None;
         cx.notify();
@@ -764,6 +1509,248 @@ impl StructureView {
 
     fn cancel_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_index_form(window, cx);
+    }
+
+    fn merged_indexes(&self, cx: &App) -> Vec<(IndexMeta, MetaPending)> {
+        let Some(tab) = self.state.read(cx).tab(self.tab) else {
+            return Vec::new();
+        };
+        merge_index_rows(&tab.structure_indexes, &tab.structure_changes.index_ops)
+    }
+
+    fn edit_selected_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let indexes = self.merged_indexes(cx);
+        let Some(ix) = self.selected_index else {
+            return;
+        };
+        let Some((index, _)) = indexes.get(ix) else {
+            return;
+        };
+        self.open_index(index, window, cx);
+    }
+
+    fn delete_selected_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let indexes = self.merged_indexes(cx);
+        let Some(ix) = self.selected_index else {
+            return;
+        };
+        let Some((index, _)) = indexes.get(ix).cloned() else {
+            return;
+        };
+        if index.kind == IndexKind::Primary {
+            self.state.update(cx, |state, cx| {
+                state.set_tab_status(self.tab, t("主键索引不可编辑").into());
+                cx.notify();
+            });
+            return;
+        }
+        let tab = self.tab;
+        self.state.update(cx, |state, cx| {
+            state.structure_remove_index(tab, &index.name);
+            cx.notify();
+        });
+        if self.index_open_name.as_deref() == Some(index.name.as_str()) {
+            self.close_index_form(window, cx);
+        }
+        self.selected_index = None;
+        cx.notify();
+    }
+
+    fn new_fk_column_field(
+        &mut self,
+        options: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> IndexColumnField {
+        let id = self.next_fk_field_id;
+        self.next_fk_field_id += 1;
+        let select = cx.new(|cx| SelectState::new(options, None, window, cx));
+        let order = cx.new(|cx| {
+            SelectState::new(
+                vec!["ASC".into(), "DESC".into()],
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        IndexColumnField { id, select, order }
+    }
+
+    fn reset_fk_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.index_column_names(cx);
+        let field = self.new_fk_column_field(options, window, cx);
+        self.fk_local_columns = vec![field];
+    }
+
+    fn refresh_fk_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.index_column_names(cx);
+        for field in &self.fk_local_columns {
+            field
+                .select
+                .update(cx, |select, cx| select.set_items(options.clone(), window, cx));
+        }
+    }
+
+    fn add_fk_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.index_column_names(cx);
+        let field = self.new_fk_column_field(options, window, cx);
+        self.fk_local_columns.push(field);
+        cx.notify();
+    }
+
+    fn remove_fk_column(&mut self, id: u64) {
+        self.fk_local_columns.retain(|field| field.id != id);
+    }
+
+    fn merged_fks(&self, cx: &App) -> Vec<(ForeignKeyMeta, MetaPending)> {
+        let Some(tab) = self.state.read(cx).tab(self.tab) else {
+            return Vec::new();
+        };
+        merge_fk_rows(&tab.structure_fks, &tab.structure_changes.fk_ops)
+    }
+
+    fn reset_local_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = false;
+        self.edit_row = None;
+        self.close_index_form(window, cx);
+        self.close_fk_form(window, cx);
+    }
+
+    fn open_fk(
+        &mut self,
+        fk: &ForeignKeyMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let options = self.index_column_names(cx);
+        self.fk_name
+            .update(cx, |input, cx| input.set_value(fk.name.as_str(), window, cx));
+        self.fk_ref_table
+            .update(cx, |input, cx| input.set_value(fk.ref_table.as_str(), window, cx));
+        self.fk_ref_columns.update(cx, |input, cx| {
+            input.set_value(fk.ref_columns.join(", "), window, cx);
+        });
+        let cols = if fk.columns.is_empty() {
+            vec![String::new()]
+        } else {
+            fk.columns.clone()
+        };
+        self.fk_local_columns.clear();
+        for col in cols {
+            let field = self.new_fk_column_field(options.clone(), window, cx);
+            let selected = options.iter().position(|item| item == &col);
+            field.select.update(cx, |select, cx| {
+                if let Some(ix) = selected {
+                    select.set_selected_index(Some(IndexPath::new(ix)), window, cx);
+                }
+            });
+            self.fk_local_columns.push(field);
+        }
+        self.fk_open_name = Some(fk.name.clone());
+        self.show_fk_form = true;
+        cx.notify();
+    }
+
+    fn save_fk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.fk_name.read(cx).value().to_string();
+        let columns: Vec<String> = self
+            .fk_local_columns
+            .iter()
+            .filter_map(|field| field.select.read(cx).selected_value().cloned())
+            .collect();
+        let ref_table = self.fk_ref_table.read(cx).value().trim().to_string();
+        let ref_columns = Self::split_csv(&self.fk_ref_columns.read(cx).value());
+        if columns.is_empty() || ref_columns.is_empty() {
+            self.state.update(cx, |state, cx| {
+                state.set_tab_status(self.tab, t("外键至少需要本表列与目标列").into());
+                cx.notify();
+            });
+            return;
+        }
+        if has_duplicate_column(&columns) {
+            self.state.update(cx, |state, cx| {
+                state.set_tab_status(self.tab, t("外键本表列不能重复").into());
+                cx.notify();
+            });
+            return;
+        }
+        let tab = self.tab;
+        let open = self.fk_open_name.clone();
+        self.state.update(cx, |state, cx| {
+            match open.as_deref() {
+                Some(old_name) => {
+                    state.structure_update_fk(
+                        tab,
+                        old_name,
+                        name,
+                        columns,
+                        ref_table,
+                        ref_columns,
+                    );
+                }
+                None => {
+                    state.structure_add_fk(tab, name, columns, ref_table, ref_columns);
+                }
+            }
+            cx.notify();
+        });
+        self.close_fk_form(window, cx);
+    }
+
+    fn delete_opened_fk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.fk_open_name.clone() else {
+            return;
+        };
+        let tab = self.tab;
+        self.state.update(cx, |state, cx| {
+            state.structure_remove_fk(tab, &name);
+            cx.notify();
+        });
+        self.close_fk_form(window, cx);
+    }
+
+    fn delete_selected_fk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fks = self.merged_fks(cx);
+        let Some(ix) = self.selected_fk else {
+            return;
+        };
+        let Some((fk, _)) = fks.get(ix).cloned() else {
+            return;
+        };
+        let tab = self.tab;
+        self.state.update(cx, |state, cx| {
+            state.structure_remove_fk(tab, &fk.name);
+            cx.notify();
+        });
+        if self.fk_open_name.as_deref() == Some(fk.name.as_str()) {
+            self.close_fk_form(window, cx);
+        }
+        self.selected_fk = None;
+        cx.notify();
+    }
+
+    fn edit_selected_fk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fks = self.merged_fks(cx);
+        let Some(ix) = self.selected_fk else {
+            return;
+        };
+        let Some((fk, _)) = fks.get(ix) else {
+            return;
+        };
+        self.open_fk(fk, window, cx);
+    }
+
+    fn close_fk_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fk_name
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.fk_ref_table
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.fk_ref_columns
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.reset_fk_fields(window, cx);
+        self.show_fk_form = false;
+        self.fk_open_name = None;
+        cx.notify();
     }
 
     fn section_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1016,125 +2003,80 @@ impl StructureView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (muted_foreground, border, muted) = {
-            let theme = cx.theme();
-            (theme.muted_foreground, theme.border, theme.muted)
-        };
         let read_only = self.state.read(cx).is_structure_read_only(self.tab);
-        let indexes: Vec<IndexMeta> = {
-            let state = self.state.read(cx);
-            let Some(tab) = state.tab(self.tab) else { return div().into_any_element() };
-            let mut list: Vec<IndexMeta> = tab
-                .structure_indexes
-                .iter()
-                .filter(|idx| {
-                    !tab.structure_changes.index_ops.iter().any(|op| {
-                        matches!(op, thinsql_core::IndexOp::Drop { name } if name == &idx.name)
-                    })
-                })
-                .cloned()
-                .collect();
-            for op in &tab.structure_changes.index_ops {
-                if let thinsql_core::IndexOp::Create {
-                    name,
-                    columns,
-                    unique,
-                } = op
-                {
-                    // 保留真实 name（可为空），展示层再替换「（自动命名）」
-                    list.push(IndexMeta {
-                        name: name.clone(),
-                        columns: columns.clone(),
-                        unique: *unique,
-                    });
-                }
-            }
-            list
-        };
-        if self.selected_index.is_some_and(|ix| ix >= indexes.len()) {
-            self.selected_index = None;
-        }
+        let row_count = self.index_table.read(cx).delegate().rows.len();
+        let selected_editable = self.selected_index.and_then(|ix| {
+            self.index_table
+                .read(cx)
+                .delegate()
+                .rows
+                .get(ix)
+                .map(|(idx, _)| idx.kind != IndexKind::Primary)
+        });
+        let can_edit_selected = selected_editable == Some(true);
+        let theme_border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let show_method = self.driver_kind(cx) != DriverKind::Oracle;
 
         let mut body = div().v_flex().flex_1().min_h_0();
         if !read_only {
             body = body.child(
-                div().h_flex().gap_2().px_2().py_1().child(
-                    Button::new("index-add")
-                        .primary()
-                        .icon(IconName::Plus)
-                        .label(t("新建索引"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.show_index_form {
-                                return;
-                            }
-                            this.index_open_name = None;
-                            this.show_index_form = true;
-                            this.index_name
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                            this.reset_index_fields(window, cx);
-                            this.index_unique = false;
-                            cx.notify();
-                        })),
-                ),
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        Button::new("index-add")
+                            .primary()
+                            .icon(IconName::Plus)
+                            .label(t("新建索引"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.index_open_name = None;
+                                this.show_index_form = true;
+                                this.index_name
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                this.index_comment
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                this.reset_index_fields(window, cx);
+                                this.sync_index_form_options(IndexKind::Index, None, window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("index-edit")
+                            .icon(named_icon(gpui_kit::assets::IconName::Pencil))
+                            .label(t("编辑选中"))
+                            .disabled(!can_edit_selected)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.edit_selected_index(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("index-remove")
+                            .icon(named_icon(gpui_kit::assets::IconName::Trash))
+                            .label(t("删除选中"))
+                            .disabled(!can_edit_selected)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.delete_selected_index(window, cx);
+                            })),
+                    ),
             );
         }
 
-        let mut list = div().v_flex().flex_1().min_h_0();
-        if indexes.is_empty() {
-            list = list.child(
+        let mut grid = div().flex_1().min_h_0().border_t_1().border_color(theme_border);
+        if row_count == 0 {
+            grid = grid.child(
                 div()
                     .p_3()
                     .text_xs()
-                    .text_color(muted_foreground)
+                    .text_color(muted)
                     .child(t("无索引")),
             );
+        } else {
+            grid = grid.child(DataTable::new(&self.index_table).stripe(true));
         }
-        for (index_ix, index) in indexes.into_iter().enumerate() {
-            let real_name = index.name.clone();
-            let display_name = if real_name.is_empty() {
-                t("（自动命名）").to_string()
-            } else {
-                real_name.clone()
-            };
-            let label = format!(
-                "{} · {}",
-                index.columns.join(", "),
-                if index.unique { t("UNIQUE") } else { t("INDEX") },
-            );
-            let selected = self.selected_index == Some(index_ix);
-            let index_for_open = index.clone();
-            let mut row = div()
-                .id(("index-row", index_ix))
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .border_b_1()
-                .border_color(border)
-                .child(div().w_48().text_xs().child(display_name))
-                .child(div().flex_1().text_xs().text_color(muted_foreground).child(label));
-            if selected {
-                row = row.bg(muted);
-            }
-            if !read_only {
-                row = row.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    this.selected_index = Some(index_ix);
-                    if event.click_count() >= 2 {
-                        this.open_index(&index_for_open, window, cx);
-                    } else {
-                        cx.notify();
-                    }
-                }));
-            } else {
-                row = row.on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_index = Some(index_ix);
-                    cx.notify();
-                }));
-            }
-            list = list.child(row);
-        }
-        body = body.child(list);
+        body = body.child(grid);
 
         if self.show_index_form && !read_only {
             self.refresh_index_options(window, cx);
@@ -1150,6 +2092,8 @@ impl StructureView {
             } else {
                 t("新建索引")
             };
+            let muted_foreground = muted;
+            let border = theme_border;
             let mut fields = div().v_flex().gap_1().min_w_0().flex_1();
             for field in &self.index_columns {
                 let id = field.id;
@@ -1166,6 +2110,11 @@ impl StructureView {
                                 .placeholder(placeholder)
                                 .disabled(options_empty)
                                 .accessibility_label(t("索引字段")),
+                        )
+                        .child(
+                            Select::new(&field.order)
+                                .w(px(88.))
+                                .accessibility_label(t("索引列排序")),
                         )
                         .child(
                             Button::new(("index-field-remove", id))
@@ -1214,40 +2163,80 @@ impl StructureView {
                         this.cancel_index(window, cx);
                     })),
             );
-            body = body.child(
-                div()
-                    .v_flex()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .px_2()
-                    .py_2()
-                    .child(div().text_sm().child(title))
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted_foreground).child(t("Name")))
-                            .child(Input::new(&self.index_name)),
-                    )
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted_foreground).child(t("Columns")))
-                            .child(fields),
-                    )
-                    .child(
-                        Checkbox::new("index-unique")
-                            .label(t("唯一"))
-                            .checked(self.index_unique)
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.index_unique = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child(actions),
-            );
+            let mut form = div()
+                .v_flex()
+                .gap_2()
+                .border_t_1()
+                .border_color(border)
+                .px_2()
+                .py_2()
+                .child(div().text_sm().child(title))
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted_foreground).child(t("Name")))
+                        .child(Input::new(&self.index_name)),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_foreground)
+                                .child(t("索引类型")),
+                        )
+                        .child(
+                            Select::new(&self.index_kind_select)
+                                .accessibility_label(t("索引类型")),
+                        ),
+                );
+            if show_method {
+                form = form.child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_foreground)
+                                .child(t("索引方法")),
+                        )
+                        .child(
+                            Select::new(&self.index_method_select)
+                                .accessibility_label(t("索引方法")),
+                        ),
+                );
+            }
+            form = form
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_foreground)
+                                .child(t("Comment")),
+                        )
+                        .child(Input::new(&self.index_comment)),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_foreground)
+                                .child(t("Columns")),
+                        )
+                        .child(fields),
+                )
+                .child(actions);
+            body = body.child(form);
         }
 
         body.into_any_element()
@@ -1266,201 +2255,204 @@ impl StructureView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let read_only = self.state.read(cx).is_structure_read_only(self.tab);
-        let theme = cx.theme();
-        let mut items: Vec<(String, String, bool)> = {
-            let state = self.state.read(cx);
-            let Some(tab) = state.tab(self.tab) else {
-                return div().into_any_element();
-            };
-            let mut out = Vec::new();
-            for fk in &tab.structure_fks {
-                let dropped = tab
-                    .structure_changes
-                    .fk_ops
-                    .iter()
-                    .any(|op| matches!(op, FkOp::Drop { name } if name == &fk.name));
-                if dropped {
-                    continue;
-                }
-                out.push((
-                    fk.name.clone(),
-                    format!(
-                        "({}) → {} ({})",
-                        fk.columns.join(", "),
-                        fk.ref_table,
-                        fk.ref_columns.join(", ")
-                    ),
-                    false,
-                ));
-            }
-            for op in &tab.structure_changes.fk_ops {
-                if let FkOp::Create {
-                    name,
-                    columns,
-                    ref_table,
-                    ref_columns,
-                } = op
-                {
-                    out.push((
-                        name.clone(),
-                        format!(
-                            "({}) → {} ({}) · {}",
-                            columns.join(", "),
-                            ref_table,
-                            ref_columns.join(", "),
-                            t("待添加")
-                        ),
-                        true,
-                    ));
-                }
-            }
-            out
-        };
+        let row_count = self.fk_table.read(cx).delegate().rows.len();
+        let has_selection = self.selected_fk.is_some();
+        let theme_border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
 
-        let mut body = div().v_flex().flex_1().min_h_0().gap_1().p_2();
+        let mut body = div().v_flex().flex_1().min_h_0();
         if !read_only {
-            body = body.child(
-                div().h_flex().gap_2().child(
-                    Button::new(("fk-new", self.tab))
-                        .icon(IconName::Plus)
-                        .label(t("添加外键"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_fk_form = true;
-                            cx.notify();
-                        })),
-                ),
-            );
-        }
-        if items.is_empty() {
-            body = body.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(t("暂无外键")),
-            );
-        }
-        for (ix, (name, detail, pending)) in items.drain(..).enumerate() {
-            let tab = self.tab;
-            let drop_name = name.clone();
             body = body.child(
                 div()
                     .h_flex()
-                    .items_center()
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded_md()
-                    .bg(if pending {
-                        theme.warning.opacity(0.12)
-                    } else {
-                        theme.muted
-                    })
                     .child(
-                        div()
-                            .flex_1()
-                            .v_flex()
-                            .child(div().text_sm().child(name))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(detail),
-                            ),
+                        Button::new(("fk-new", self.tab))
+                            .primary()
+                            .icon(IconName::Plus)
+                            .label(t("添加外键"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.fk_open_name = None;
+                                this.show_fk_form = true;
+                                this.fk_name
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                this.fk_ref_table
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                this.fk_ref_columns
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                this.reset_fk_fields(window, cx);
+                                cx.notify();
+                            })),
                     )
-                    .when(!read_only, |row| {
-                        row.child(
-                            Button::new(format!("fk-drop-{tab}-{ix}"))
-                                .ghost()
-                                .label(t("删除外键"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.update(cx, |state, cx| {
-                                        state.structure_remove_fk(tab, &drop_name);
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+                    .child(
+                        Button::new(("fk-edit", self.tab))
+                            .icon(named_icon(gpui_kit::assets::IconName::Pencil))
+                            .label(t("编辑选中"))
+                            .disabled(!has_selection)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.edit_selected_fk(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("fk-remove", self.tab))
+                            .icon(named_icon(gpui_kit::assets::IconName::Trash))
+                            .label(t("删除选中"))
+                            .disabled(!has_selection)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.delete_selected_fk(window, cx);
+                            })),
+                    ),
             );
         }
+
+        let mut grid = div().flex_1().min_h_0().border_t_1().border_color(theme_border);
+        if row_count == 0 {
+            grid = grid.child(
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(t("暂无外键")),
+            );
+        } else {
+            grid = grid.child(DataTable::new(&self.fk_table).stripe(true));
+        }
+        body = body.child(grid);
+
         if self.show_fk_form && !read_only {
+            self.refresh_fk_options(window, cx);
+            let options = self.index_column_names(cx);
+            let options_empty = options.is_empty();
+            let placeholder = if options_empty {
+                t("无可用字段")
+            } else {
+                t("选择列")
+            };
+            let editing_existing = self.fk_open_name.is_some();
+            let title = if editing_existing {
+                t("编辑外键")
+            } else {
+                t("添加外键")
+            };
+            let muted_foreground = muted;
+            let border = theme_border;
+            let mut fields = div().v_flex().gap_1().min_w_0().flex_1();
+            for field in &self.fk_local_columns {
+                let id = field.id;
+                let removable = self.fk_local_columns.len() > 1;
+                fields = fields.child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Select::new(&field.select)
+                                .flex_1()
+                                .min_w_0()
+                                .placeholder(placeholder)
+                                .disabled(options_empty)
+                                .accessibility_label(t("外键本表列")),
+                        )
+                        .child(
+                            Button::new(("fk-field-remove", id))
+                                .ghost()
+                                .label(t("删除字段"))
+                                .disabled(!removable)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_fk_column(id);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            fields = fields.child(
+                div().child(
+                    Button::new(("fk-field-add", self.tab))
+                        .ghost()
+                        .label(t("添加字段"))
+                        .disabled(options_empty)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_fk_column(window, cx);
+                        })),
+                ),
+            );
+            let mut actions = div().h_flex().gap_2().child(
+                Button::new(("fk-save", self.tab))
+                    .primary()
+                    .label(t("保存"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.save_fk(window, cx);
+                    })),
+            );
+            if editing_existing {
+                actions = actions.child(
+                    Button::new(("fk-delete", self.tab))
+                        .label(t("删除"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.delete_opened_fk(window, cx);
+                        })),
+                );
+            }
+            actions = actions.child(
+                Button::new(("fk-cancel", self.tab))
+                    .label(t("取消"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_fk_form(window, cx);
+                    })),
+            );
             body = body.child(
                 div()
                     .v_flex()
                     .gap_2()
-                    .p_2()
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded_md()
-                    .child(Input::new(&self.fk_name))
-                    .child(Input::new(&self.fk_columns))
-                    .child(Input::new(&self.fk_ref_table))
-                    .child(Input::new(&self.fk_ref_columns))
+                    .border_t_1()
+                    .border_color(border)
+                    .px_2()
+                    .py_2()
+                    .child(div().text_sm().child(title))
                     .child(
                         div()
-                            .h_flex()
-                            .gap_2()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted_foreground).child(t("Name")))
+                            .child(Input::new(&self.fk_name)),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted_foreground).child(t("Columns")))
+                            .child(fields),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
                             .child(
-                                Button::new(("fk-save", self.tab))
-                                    .primary()
-                                    .label(t("保存"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let name = this.fk_name.read(cx).value().to_string();
-                                        let columns =
-                                            Self::split_csv(&this.fk_columns.read(cx).value());
-                                        let ref_table =
-                                            this.fk_ref_table.read(cx).value().trim().to_string();
-                                        let ref_columns =
-                                            Self::split_csv(&this.fk_ref_columns.read(cx).value());
-                                        if columns.is_empty() || ref_columns.is_empty() {
-                                            this.state.update(cx, |state, cx| {
-                                                state.set_tab_status(
-                                                    this.tab,
-                                                    t("外键至少需要本表列与目标列").into(),
-                                                );
-                                                cx.notify();
-                                            });
-                                            return;
-                                        }
-                                        let tab = this.tab;
-                                        this.state.update(cx, |state, cx| {
-                                            state.structure_add_fk(
-                                                tab,
-                                                name,
-                                                columns,
-                                                ref_table,
-                                                ref_columns,
-                                            );
-                                            cx.notify();
-                                        });
-                                        this.fk_name.update(cx, |i, cx| {
-                                            i.set_value("", window, cx);
-                                        });
-                                        this.fk_columns.update(cx, |i, cx| {
-                                            i.set_value("", window, cx);
-                                        });
-                                        this.fk_ref_table.update(cx, |i, cx| {
-                                            i.set_value("", window, cx);
-                                        });
-                                        this.fk_ref_columns.update(cx, |i, cx| {
-                                            i.set_value("", window, cx);
-                                        });
-                                        this.show_fk_form = false;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_foreground)
+                                    .child(t("目标表")),
                             )
+                            .child(Input::new(&self.fk_ref_table)),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
                             .child(
-                                Button::new(("fk-cancel", self.tab))
-                                    .label(t("取消"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_fk_form = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_foreground)
+                                    .child(t("目标列，逗号分隔")),
+                            )
+                            .child(Input::new(&self.fk_ref_columns)),
+                    )
+                    .child(actions),
             );
         }
-        let _ = window;
+
         body.into_any_element()
     }
 
@@ -1547,12 +2539,13 @@ impl StructureView {
                         Button::new("structure-discard")
                             .icon(IconName::Undo)
                             .label(t("放弃"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let tab = this.tab;
                                 this.state.update(cx, |state, cx| {
                                     state.structure_discard(tab);
                                     cx.notify();
                                 });
+                                this.reset_local_editors(window, cx);
                             })),
                     ),
             );
@@ -1583,8 +2576,97 @@ impl StructureView {
     }
 }
 
+impl StructureView {
+    fn on_cancel_form(
+        &mut self,
+        _: &StructureCancelForm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing || self.show_index_form || self.show_fk_form {
+            self.reset_local_editors(window, cx);
+        }
+    }
+
+    fn on_delete_selected(
+        &mut self,
+        _: &StructureDeleteSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.read(cx).is_structure_read_only(self.tab) {
+            return;
+        }
+        if self.editing || self.show_index_form || self.show_fk_form {
+            return;
+        }
+        match self.section {
+            Section::Columns => {
+                if let Some(row) = self.selected {
+                    let tab = self.tab;
+                    self.state.update(cx, |state, cx| {
+                        state.structure_remove_column(tab, row);
+                        cx.notify();
+                    });
+                    self.selected = None;
+                    cx.notify();
+                }
+            }
+            Section::Indexes => self.delete_selected_index(window, cx),
+            Section::ForeignKeys => self.delete_selected_fk(window, cx),
+            Section::Ddl => {}
+        }
+    }
+
+    fn drain_menu_signals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.column_edit_from_menu.take() {
+            self.selected = Some(row);
+            self.edit_request = Some(Some(row));
+        }
+        if let Some(row) = self.index_edit_from_menu.take() {
+            self.selected_index = Some(row);
+            self.index_edit_request = true;
+        }
+        if let Some(name) = self.index_delete_from_menu.take() {
+            let tab = self.tab;
+            self.state.update(cx, |state, cx| {
+                state.structure_remove_index(tab, &name);
+                cx.notify();
+            });
+            if self.index_open_name.as_deref() == Some(name.as_str()) {
+                self.close_index_form(window, cx);
+            }
+            self.selected_index = None;
+        }
+        if let Some(row) = self.fk_edit_from_menu.take() {
+            self.selected_fk = Some(row);
+            self.fk_edit_request = true;
+        }
+        if let Some(name) = self.fk_delete_from_menu.take() {
+            let tab = self.tab;
+            self.state.update(cx, |state, cx| {
+                state.structure_remove_fk(tab, &name);
+                cx.notify();
+            });
+            if self.fk_open_name.as_deref() == Some(name.as_str()) {
+                self.close_fk_form(window, cx);
+            }
+            self.selected_fk = None;
+        }
+        if self.index_edit_request {
+            self.index_edit_request = false;
+            self.edit_selected_index(window, cx);
+        }
+        if self.fk_edit_request {
+            self.fk_edit_request = false;
+            self.edit_selected_fk(window, cx);
+        }
+    }
+}
+
 impl Render for StructureView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drain_menu_signals(window, cx);
         self.tick_edit(window, cx);
         self.apply_pending_select_sync(window, cx);
         self.sync(cx);
@@ -1611,6 +2693,9 @@ impl Render for StructureView {
             .v_flex()
             .size_full()
             .bg(background)
+            .key_context(actions::STRUCTURE_CONTEXT)
+            .on_action(cx.listener(Self::on_cancel_form))
+            .on_action(cx.listener(Self::on_delete_selected))
             .child(section)
             .child(content)
             .child(
@@ -1628,7 +2713,10 @@ impl Render for StructureView {
 
 #[cfg(test)]
 mod tests {
-    use super::has_duplicate_column;
+    use super::{
+        MetaPending, assign_create_pendings, has_duplicate_column, merge_fk_rows, merge_index_rows,
+    };
+    use thinsql_core::model::{FkOp, ForeignKeyMeta, IndexColumn, IndexKind, IndexMeta, IndexOp};
 
     #[test]
     fn index_columns_allow_empty_and_distinct_selection() {
@@ -1645,5 +2733,65 @@ mod tests {
             "status".into(),
             "id".into()
         ]));
+    }
+
+    #[test]
+    fn assign_create_pendings_consumes_replace_slots() {
+        assert_eq!(
+            assign_create_pendings(1, 2),
+            vec![MetaPending::Modified, MetaPending::Added]
+        );
+        assert_eq!(
+            assign_create_pendings(0, 1),
+            vec![MetaPending::Added]
+        );
+    }
+
+    #[test]
+    fn merge_index_rows_marks_update_as_modified() {
+        let loaded = vec![IndexMeta {
+            name: "idx_a".into(),
+            columns: vec![IndexColumn::new("id")],
+            kind: IndexKind::Index,
+            method: None,
+            comment: None,
+        }];
+        let ops = vec![
+            IndexOp::Drop {
+                name: "idx_a".into(),
+            },
+            IndexOp::Create {
+                name: "idx_b".into(),
+                columns: vec![IndexColumn::new("id")],
+                kind: IndexKind::Unique,
+                method: Some("BTREE".into()),
+                comment: Some("note".into()),
+            },
+        ];
+        let rows = merge_index_rows(&loaded, &ops);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.name, "idx_b");
+        assert_eq!(rows[0].0.kind, IndexKind::Unique);
+        assert_eq!(rows[0].0.method.as_deref(), Some("BTREE"));
+        assert_eq!(rows[0].1, MetaPending::Modified);
+    }
+
+    #[test]
+    fn merge_fk_rows_marks_pure_create_as_added() {
+        let loaded = vec![ForeignKeyMeta {
+            name: "fk_old".into(),
+            columns: vec!["a".into()],
+            ref_table: "t".into(),
+            ref_columns: vec!["id".into()],
+        }];
+        let ops = vec![FkOp::Create {
+            name: "fk_new".into(),
+            columns: vec!["a".into()],
+            ref_table: "t".into(),
+            ref_columns: vec!["id".into()],
+        }];
+        let rows = merge_fk_rows(&loaded, &ops);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].1, MetaPending::Added);
     }
 }

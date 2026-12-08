@@ -358,13 +358,84 @@ pub enum ColumnOp {
     },
 }
 
+/// 索引种类（唯一性由 kind 推导，不再单独存 unique）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexKind {
+    Primary,
+    Unique,
+    #[default]
+    Index,
+    Fulltext,
+}
+
+impl IndexKind {
+    pub fn is_unique(self) -> bool {
+        matches!(self, Self::Primary | Self::Unique)
+    }
+}
+
+/// 索引列排序方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexOrder {
+    #[default]
+    Asc,
+    Desc,
+}
+
+/// 索引中的一列（含排序方向）。Agent 兼容：可反序列化为纯字符串。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IndexColumn {
+    pub name: String,
+    #[serde(default)]
+    pub order: IndexOrder,
+}
+
+impl IndexColumn {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            order: IndexOrder::Asc,
+        }
+    }
+
+    pub fn with_order(name: impl Into<String>, order: IndexOrder) -> Self {
+        Self {
+            name: name.into(),
+            order,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IndexColumn {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Name(String),
+            Full {
+                name: String,
+                #[serde(default)]
+                order: IndexOrder,
+            },
+        }
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::Name(name) => Self::new(name),
+            Raw::Full { name, order } => Self { name, order },
+        })
+    }
+}
+
 /// 一条索引变更。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexOp {
     Create {
         name: String,
-        columns: Vec<String>,
-        unique: bool,
+        columns: Vec<IndexColumn>,
+        kind: IndexKind,
+        method: Option<String>,
+        comment: Option<String>,
     },
     Drop {
         name: String,
@@ -399,11 +470,52 @@ impl StructureChange {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexMeta {
     pub name: String,
-    pub columns: Vec<String>,
-    pub unique: bool,
+    pub columns: Vec<IndexColumn>,
+    pub kind: IndexKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+impl IndexMeta {
+    pub fn is_unique(&self) -> bool {
+        self.kind.is_unique()
+    }
+}
+
+impl<'de> Deserialize<'de> for IndexMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            name: String,
+            #[serde(default)]
+            columns: Vec<IndexColumn>,
+            #[serde(default)]
+            kind: Option<IndexKind>,
+            #[serde(default)]
+            unique: Option<bool>,
+            #[serde(default)]
+            method: Option<String>,
+            #[serde(default)]
+            comment: Option<String>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let kind = raw.kind.unwrap_or_else(|| match raw.unique {
+            Some(true) => IndexKind::Unique,
+            _ => IndexKind::Index,
+        });
+        Ok(Self {
+            name: raw.name,
+            columns: raw.columns,
+            kind,
+            method: raw.method,
+            comment: raw.comment,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -17,11 +17,12 @@ use oracledb::{
 use crate::error::{Error, ErrorKind, ServerError};
 use crate::model::{
     ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, ForeignKeyMeta,
-    IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page, QueryResult, ResultColumn, RowChange,
-    SchemaMeta, StructureChange, TableKind, TableMeta, TableRef,
+    IndexColumn, IndexKind, IndexMeta, IndexOp, IndexOrder, ObjectKind, ObjectMeta, Page,
+    QueryResult, ResultColumn, RowChange, SchemaMeta, StructureChange, TableKind, TableMeta,
+    TableRef,
 };
 use crate::provider::{self, CancelToken, Capabilities, DatabaseProvider, EscapeStyle};
-use crate::value::Value;
+use crate::value::{sql_literal, Value};
 
 pub struct OracleProvider {
     conn: Option<Connection>,
@@ -712,31 +713,65 @@ impl DatabaseProvider for OracleProvider {
         let rows = query_meta_rows(
             conn,
             "SELECT i.index_name, i.uniqueness, \
-                    LISTAGG(ic.column_name, ',') WITHIN GROUP (ORDER BY ic.column_position) AS cols \
+                    CASE WHEN c.constraint_type = 'P' THEN 'Y' ELSE 'N' END AS is_pk, \
+                    ic.column_name, ic.descend, ic.column_position \
              FROM all_indexes i \
              JOIN all_ind_columns ic \
                ON i.owner = ic.index_owner AND i.index_name = ic.index_name \
+             LEFT JOIN all_constraints c \
+               ON c.owner = i.table_owner AND c.table_name = i.table_name \
+              AND c.index_name = i.index_name AND c.constraint_type = 'P' \
              WHERE i.table_owner = :1 AND i.table_name = :2 \
-             GROUP BY i.index_name, i.uniqueness \
-             ORDER BY i.index_name",
+             ORDER BY i.index_name, ic.column_position",
             &[&owner, &name],
         )?;
 
-        collect_meta(&rows, "索引列表", |row| {
-            let index_name: String = row.get(0)?;
-            let uniqueness: String = row.get(1)?;
-            let cols: Option<String> = row.get(2)?;
-            Ok(IndexMeta {
+        let mut out: Vec<IndexMeta> = Vec::new();
+        for row in &rows {
+            let index_name: String = row.get(0).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let uniqueness: String = row.get(1).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let is_pk: String = row.get(2).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let col_name: String = row.get(3).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let descend: Option<String> = row.get(4).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let order = if descend
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("DESC"))
+            {
+                IndexOrder::Desc
+            } else {
+                IndexOrder::Asc
+            };
+            let col = IndexColumn::with_order(col_name, order);
+            if let Some(last) = out.last_mut().filter(|idx| idx.name == index_name) {
+                last.columns.push(col);
+                continue;
+            }
+            let kind = if is_pk.eq_ignore_ascii_case("Y") {
+                IndexKind::Primary
+            } else if uniqueness.eq_ignore_ascii_case("UNIQUE") {
+                IndexKind::Unique
+            } else {
+                IndexKind::Index
+            };
+            out.push(IndexMeta {
                 name: index_name,
-                columns: cols
-                    .unwrap_or_default()
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect(),
-                unique: uniqueness.eq_ignore_ascii_case("UNIQUE"),
-            })
-        })
+                columns: vec![col],
+                kind,
+                method: None,
+                comment: None,
+            });
+        }
+        Ok(out)
     }
 
     fn list_foreign_keys(&mut self, table: &TableRef) -> Result<Vec<ForeignKeyMeta>, Error> {
@@ -861,6 +896,14 @@ impl DatabaseProvider for OracleProvider {
     }
 }
 
+fn format_oracle_index_column(col: &IndexColumn) -> String {
+    let quoted = quote_ident(&col.name);
+    match col.order {
+        IndexOrder::Asc => quoted,
+        IndexOrder::Desc => format!("{quoted} DESC"),
+    }
+}
+
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -973,20 +1016,25 @@ pub fn build_oracle_alter(table: &TableRef, change: &StructureChange) -> Vec<Str
         if let IndexOp::Create {
             name,
             columns,
-            unique,
+            kind,
+            comment,
+            ..
         } = op
         {
             let cols = columns
                 .iter()
-                .map(|c| quote_ident(c))
+                .map(format_oracle_index_column)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let unique = if *unique { "UNIQUE " } else { "" };
+            let unique = if kind.is_unique() { "UNIQUE " } else { "" };
             let idx_name = if name.trim().is_empty() {
                 format!(
                     "{}_{}_idx",
                     table.name,
-                    columns.first().map(String::as_str).unwrap_or("col")
+                    columns
+                        .first()
+                        .map(|c| c.name.as_str())
+                        .unwrap_or("col")
                 )
             } else {
                 name.clone()
@@ -995,6 +1043,13 @@ pub fn build_oracle_alter(table: &TableRef, change: &StructureChange) -> Vec<Str
                 "CREATE {unique}INDEX {} ON {target} ({cols})",
                 quote_ident(&idx_name)
             ));
+            if let Some(comment) = comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                sqls.push(format!(
+                    "COMMENT ON INDEX {} IS {}",
+                    quote_ident(&idx_name),
+                    sql_literal(&Value::Text(comment.into()), EscapeStyle::Standard)
+                ));
+            }
         }
     }
 
@@ -1039,6 +1094,32 @@ pub fn build_oracle_alter(table: &TableRef, change: &StructureChange) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{IndexColumn, IndexKind, IndexOp, IndexOrder, StructureChange};
+
+    fn table() -> TableRef {
+        TableRef::new(Some("SCOTT".into()), "USERS")
+    }
+
+    #[test]
+    fn index_create_emits_desc_and_comment() {
+        let change = StructureChange {
+            column_ops: Vec::new(),
+            index_ops: vec![IndexOp::Create {
+                name: "IDX_CREATED".into(),
+                columns: vec![IndexColumn::with_order("CREATED_AT", IndexOrder::Desc)],
+                kind: IndexKind::Unique,
+                method: None,
+                comment: Some("by time".into()),
+            }],
+            fk_ops: vec![],
+        };
+        let sqls = build_oracle_alter(&table(), &change);
+        assert_eq!(
+            sqls[0],
+            "CREATE UNIQUE INDEX \"IDX_CREATED\" ON \"SCOTT\".\"USERS\" (\"CREATED_AT\" DESC)"
+        );
+        assert_eq!(sqls[1], "COMMENT ON INDEX \"IDX_CREATED\" IS 'by time'");
+    }
 
     #[test]
     fn connect_string_uses_easy_connect() {

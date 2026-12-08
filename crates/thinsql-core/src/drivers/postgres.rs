@@ -12,11 +12,12 @@ use postgres::{Client, NoTls};
 use crate::error::{Error, ErrorKind, ServerError};
 use crate::model::{
     ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, ForeignKeyMeta,
-    IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page, QueryResult, ResultColumn, RowChange,
-    SchemaMeta, SslMode, StructureChange, TableKind, TableMeta, TableRef,
+    IndexColumn, IndexKind, IndexMeta, IndexOp, IndexOrder, ObjectKind, ObjectMeta, Page,
+    QueryResult, ResultColumn, RowChange, SchemaMeta, SslMode, StructureChange, TableKind,
+    TableMeta, TableRef,
 };
 use crate::provider::{self, CancelToken, Capabilities, DatabaseProvider, EscapeStyle};
-use crate::value::Value;
+use crate::value::{sql_literal, Value};
 
 use super::pg_numeric::decode_numeric;
 
@@ -604,36 +605,77 @@ impl DatabaseProvider for PostgresProvider {
         let client = self.client()?;
         let rows = client
             .query(
-                "SELECT i.relname, ix.indisunique, \
-                        array_to_string(ARRAY( \
-                          SELECT a.attname FROM pg_catalog.pg_attribute a \
-                          WHERE a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) \
-                        ), ',') AS cols \
+                "SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, \
+                        obj_description(i.oid, 'pg_class') AS comment, \
+                        a.attname, \
+                        COALESCE(pg_index_column_has_property(i.oid, k.ord::int, 'desc'), false) AS is_desc, \
+                        k.ord \
                  FROM pg_catalog.pg_class t \
                  JOIN pg_catalog.pg_index ix ON t.oid = ix.indrelid \
                  JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid \
                  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+                 JOIN pg_catalog.pg_am am ON am.oid = i.relam \
+                 JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true \
+                 JOIN pg_catalog.pg_attribute a \
+                   ON a.attrelid = t.oid AND a.attnum = k.attnum \
                  WHERE n.nspname = COALESCE($1, current_schema()) AND t.relname = $2 \
-                 ORDER BY i.relname",
+                   AND k.attnum > 0 \
+                 ORDER BY i.relname, k.ord",
                 &[&table.schema.as_deref(), &table.name],
             )
             .map_err(map_pg_error)?;
 
-        collect_meta(&rows, "索引列表", |row| {
-            let name: String = row.try_get(0)?;
-            let unique: bool = row.try_get(1)?;
-            let cols: Option<String> = row.try_get(2)?;
-            Ok(IndexMeta {
+        let mut out: Vec<IndexMeta> = Vec::new();
+        for row in &rows {
+            let name: String = row.try_get(0).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let unique: bool = row.try_get(1).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let primary: bool = row.try_get(2).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let method: String = row.try_get(3).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let comment: Option<String> = row.try_get(4).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let col_name: String = row.try_get(5).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let is_desc: bool = row.try_get(6).map_err(|e| {
+                Error::new(ErrorKind::Internal, format!("解析索引列表失败: {e}"))
+            })?;
+            let order = if is_desc {
+                IndexOrder::Desc
+            } else {
+                IndexOrder::Asc
+            };
+            let col = IndexColumn::with_order(col_name, order);
+            if let Some(last) = out.last_mut().filter(|idx| idx.name == name) {
+                last.columns.push(col);
+                continue;
+            }
+            let kind = if primary {
+                IndexKind::Primary
+            } else if unique {
+                IndexKind::Unique
+            } else {
+                IndexKind::Index
+            };
+            out.push(IndexMeta {
                 name,
-                columns: cols
-                    .unwrap_or_default()
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect(),
-                unique,
-            })
-        })
+                columns: vec![col],
+                kind,
+                method: Some(method),
+                comment: comment
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty()),
+            });
+        }
+        Ok(out)
     }
 
     fn list_foreign_keys(&mut self, table: &TableRef) -> Result<Vec<ForeignKeyMeta>, Error> {
@@ -775,25 +817,18 @@ impl DatabaseProvider for PostgresProvider {
         lines.push(parts.join(",\n"));
         lines.push(");".into());
         for idx in indexes {
+            if idx.kind == IndexKind::Primary {
+                continue;
+            }
             if idx
                 .columns
                 .iter()
-                .all(|c| pk_cols.iter().any(|pk| pk == c))
-                && idx.unique
+                .all(|c| pk_cols.iter().any(|pk| pk == &c.name))
+                && idx.is_unique()
             {
                 continue;
             }
-            let cols = idx
-                .columns
-                .iter()
-                .map(|c| quote_ident(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let unique = if idx.unique { "UNIQUE " } else { "" };
-            lines.push(format!(
-                "CREATE {unique}INDEX {} ON {target} ({cols});",
-                quote_ident(&idx.name)
-            ));
+            lines.extend(format_pg_index_sqls(&target, &idx, true));
         }
         Ok(lines.join("\n"))
     }
@@ -801,6 +836,56 @@ impl DatabaseProvider for PostgresProvider {
 
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn format_pg_index_column(col: &IndexColumn) -> String {
+    let quoted = quote_ident(&col.name);
+    match col.order {
+        IndexOrder::Asc => quoted,
+        IndexOrder::Desc => format!("{quoted} DESC"),
+    }
+}
+
+fn format_pg_index_sqls(target: &str, idx: &IndexMeta, with_semicolon: bool) -> Vec<String> {
+    let cols = idx
+        .columns
+        .iter()
+        .map(format_pg_index_column)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unique = if idx.kind.is_unique() { "UNIQUE " } else { "" };
+    let using = idx
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(" USING {m}"))
+        .unwrap_or_default();
+    let mut create = format!(
+        "CREATE {unique}INDEX {} ON {target}{using} ({cols})",
+        quote_ident(&idx.name)
+    );
+    if with_semicolon {
+        create.push(';');
+    }
+    let mut sqls = vec![create];
+    if let Some(comment) = idx
+        .comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        let mut comment_sql = format!(
+            "COMMENT ON INDEX {} IS {}",
+            quote_ident(&idx.name),
+            sql_literal(&Value::Text(comment.into()), EscapeStyle::Standard)
+        );
+        if with_semicolon {
+            comment_sql.push(';');
+        }
+        sqls.push(comment_sql);
+    }
+    sqls
 }
 
 fn pg_default_sql(value: &str) -> String {
@@ -936,24 +1021,30 @@ pub fn build_postgres_alter(table: &TableRef, change: &StructureChange) -> Vec<S
         if let IndexOp::Create {
             name,
             columns,
-            unique,
+            kind,
+            method,
+            comment,
         } = op
         {
-            let cols = columns
-                .iter()
-                .map(|c| quote_ident(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let unique = if *unique { "UNIQUE " } else { "" };
-            let idx_name = if name.trim().is_empty() {
-                format!("{}_{}_idx", table.name, columns.first().map(String::as_str).unwrap_or("col"))
-            } else {
-                name.clone()
+            let meta = IndexMeta {
+                name: if name.trim().is_empty() {
+                    format!(
+                        "{}_{}_idx",
+                        table.name,
+                        columns
+                            .first()
+                            .map(|c| c.name.as_str())
+                            .unwrap_or("col")
+                    )
+                } else {
+                    name.clone()
+                },
+                columns: columns.clone(),
+                kind: *kind,
+                method: method.clone(),
+                comment: comment.clone(),
             };
-            sqls.push(format!(
-                "CREATE {unique}INDEX {} ON {target} ({cols})",
-                quote_ident(&idx_name)
-            ));
+            sqls.extend(format_pg_index_sqls(&target, &meta, false));
         }
     }
 
@@ -994,6 +1085,35 @@ pub fn build_postgres_alter(table: &TableRef, change: &StructureChange) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{IndexColumn, IndexKind, IndexMeta, IndexOp, IndexOrder, StructureChange};
+
+    fn table() -> TableRef {
+        TableRef::new(Some("public".into()), "users")
+    }
+
+    #[test]
+    fn index_create_emits_desc_using_and_comment() {
+        let change = StructureChange {
+            column_ops: Vec::new(),
+            index_ops: vec![IndexOp::Create {
+                name: "idx_created".into(),
+                columns: vec![IndexColumn::with_order("created_at", IndexOrder::Desc)],
+                kind: IndexKind::Index,
+                method: Some("btree".into()),
+                comment: Some("by time".into()),
+            }],
+            fk_ops: vec![],
+        };
+        let sqls = build_postgres_alter(&table(), &change);
+        assert_eq!(
+            sqls[0],
+            "CREATE INDEX \"idx_created\" ON \"public\".\"users\" USING btree (\"created_at\" DESC)"
+        );
+        assert_eq!(
+            sqls[1],
+            "COMMENT ON INDEX \"idx_created\" IS 'by time'"
+        );
+    }
 
     fn numeric_raw(weight: i16, sign: u16, dscale: u16, digits: &[u16]) -> Vec<u8> {
         let mut out = Vec::new();

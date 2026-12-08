@@ -9,10 +9,10 @@ use mysql::prelude::Queryable;
 use mysql::{Column as MyColumn, Conn, Opts, OptsBuilder, Row as MyRow, TxOpts, Value as MyValue};
 
 use crate::error::{Error, ErrorKind, ServerError};
-use crate::model::{ObjectKind, ObjectMeta, 
-    ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, ForeignKeyMeta, IndexMeta,
-    IndexOp, Page, QueryResult, ResultColumn, RowChange, SchemaMeta, SslMode, StructureChange,
-    TableKind, TableMeta, TableRef,
+use crate::model::{
+    ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, ForeignKeyMeta, IndexColumn,
+    IndexKind, IndexMeta, IndexOp, IndexOrder, ObjectKind, ObjectMeta, Page, QueryResult,
+    ResultColumn, RowChange, SchemaMeta, SslMode, StructureChange, TableKind, TableMeta, TableRef,
 };
 use crate::provider::{self, CancelToken, Capabilities, DatabaseProvider, EscapeStyle};
 use crate::value::{Value, sql_literal};
@@ -566,27 +566,27 @@ impl DatabaseProvider for MySqlProvider {
 
     fn list_indexes(&mut self, table: &TableRef) -> Result<Vec<IndexMeta>, Error> {
         let conn = self.conn()?;
-        let rows: Vec<(String, String, Option<i64>)> = conn
+        // 按列展开，再在 Rust 里聚合成 IndexMeta（保留 ASC/DESC、方法、注释）。
+        let rows: Vec<(
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        )> = conn
             .exec(
-                "SELECT INDEX_NAME, \
-                        GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS cols, \
-                        MIN(NON_UNIQUE) \
+                "SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE, \
+                        COLLATION, INDEX_COMMENT, SEQ_IN_INDEX \
                  FROM information_schema.STATISTICS \
                  WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
-                 GROUP BY INDEX_NAME \
-                 ORDER BY INDEX_NAME",
+                 ORDER BY INDEX_NAME, SEQ_IN_INDEX",
                 (table.schema.as_deref(), table.name.as_str()),
             )
             .map_err(map_mysql_error)?;
 
-        Ok(rows
-            .into_iter()
-            .map(|(name, cols, non_unique)| IndexMeta {
-                columns: cols.split(',').map(|s| s.to_string()).collect(),
-                unique: non_unique.unwrap_or(1) == 0,
-                name,
-            })
-            .collect())
+        Ok(aggregate_mysql_indexes(rows))
     }
 
     fn list_foreign_keys(&mut self, table: &TableRef) -> Result<Vec<ForeignKeyMeta>, Error> {
@@ -682,6 +682,67 @@ impl DatabaseProvider for MySqlProvider {
 
 fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
+}
+
+fn format_mysql_index_column(col: &IndexColumn) -> String {
+    let quoted = quote_ident(&col.name);
+    match col.order {
+        IndexOrder::Asc => quoted,
+        IndexOrder::Desc => format!("{quoted} DESC"),
+    }
+}
+
+fn aggregate_mysql_indexes(
+    rows: Vec<(
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    )>,
+) -> Vec<IndexMeta> {
+    let mut out: Vec<IndexMeta> = Vec::new();
+    for (name, column, non_unique, index_type, collation, comment, _seq) in rows {
+        let order = match collation.as_deref() {
+            Some("D") => IndexOrder::Desc,
+            _ => IndexOrder::Asc,
+        };
+        let col = IndexColumn::with_order(column, order);
+        if let Some(last) = out.last_mut().filter(|idx| idx.name == name) {
+            last.columns.push(col);
+            continue;
+        }
+        let index_type = index_type.unwrap_or_default();
+        let kind = if name.eq_ignore_ascii_case("PRIMARY") {
+            IndexKind::Primary
+        } else if index_type.eq_ignore_ascii_case("FULLTEXT") {
+            IndexKind::Fulltext
+        } else if non_unique.unwrap_or(1) == 0 {
+            IndexKind::Unique
+        } else {
+            IndexKind::Index
+        };
+        let method = if index_type.eq_ignore_ascii_case("BTREE")
+            || index_type.eq_ignore_ascii_case("HASH")
+        {
+            Some(index_type.to_ascii_uppercase())
+        } else {
+            None
+        };
+        let comment = comment
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        out.push(IndexMeta {
+            name,
+            columns: vec![col],
+            kind,
+            method,
+            comment,
+        });
+    }
+    out
 }
 
 /// 默认值：已知表达式（当前时间、NULL、数字、已加引号的字面量）原样保留，
@@ -835,23 +896,37 @@ pub fn build_mysql_alter(table: &TableRef, change: &StructureChange) -> Vec<Stri
         if let IndexOp::Create {
             name,
             columns,
-            unique,
+            kind,
+            method,
+            comment,
         } = op
         {
             let cols = columns
                 .iter()
-                .map(|c| quote_ident(c))
+                .map(format_mysql_index_column)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let kind = if *unique { "UNIQUE INDEX" } else { "INDEX" };
+            let index_kind = match kind {
+                IndexKind::Unique | IndexKind::Primary => "UNIQUE INDEX",
+                IndexKind::Fulltext => "FULLTEXT INDEX",
+                IndexKind::Index => "INDEX",
+            };
             let name = if name.trim().is_empty() {
                 String::new()
             } else {
                 format!("{} ", quote_ident(name))
             };
-            sqls.push(format!(
-                "ALTER TABLE {target} ADD {kind} {name}({cols})"
-            ));
+            let mut sql = format!("ALTER TABLE {target} ADD {index_kind} {name}({cols})");
+            if let Some(method) = method.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                // FULLTEXT 不用 USING；BTREE/HASH 才附加
+                if !matches!(kind, IndexKind::Fulltext) {
+                    sql.push_str(&format!(" USING {}", method.to_ascii_uppercase()));
+                }
+            }
+            if let Some(comment) = comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                sql.push_str(&format!(" COMMENT {}", sql_literal(&Value::Text(comment.into()), EscapeStyle::Backslash)));
+            }
+            sqls.push(sql);
         }
     }
 
@@ -891,7 +966,10 @@ pub fn build_mysql_alter(table: &TableRef, change: &StructureChange) -> Vec<Stri
 #[cfg(test)]
 mod alter_tests {
     use super::*;
-    use crate::model::{ColumnOp, ColumnSpec, IndexOp, StructureChange};
+    use crate::model::{
+        ColumnOp, ColumnSpec, IndexColumn, IndexKind, IndexOp, IndexOrder, StructureChange,
+    };
+    use super::aggregate_mysql_indexes;
 
     fn table() -> TableRef {
         TableRef::new(Some("db".into()), "users")
@@ -1017,8 +1095,10 @@ mod alter_tests {
                 },
                 IndexOp::Create {
                     name: "uk_email".into(),
-                    columns: vec!["email".into()],
-                    unique: true,
+                    columns: vec![IndexColumn::new("email")],
+                    kind: IndexKind::Unique,
+                    method: None,
+                    comment: None,
                 },
             ],
             fk_ops: vec![],
@@ -1040,13 +1120,21 @@ mod alter_tests {
             index_ops: vec![
                 IndexOp::Create {
                     name: "idx_user_status".into(),
-                    columns: vec!["user_id".into(), "status".into()],
-                    unique: false,
+                    columns: vec![IndexColumn::new("user_id"), IndexColumn::new("status")],
+                    kind: IndexKind::Index,
+                    method: None,
+                    comment: None,
                 },
                 IndexOp::Create {
                     name: "uk_tenant_email".into(),
-                    columns: vec!["tenant_id".into(), "email".into(), "deleted_at".into()],
-                    unique: true,
+                    columns: vec![
+                        IndexColumn::new("tenant_id"),
+                        IndexColumn::new("email"),
+                        IndexColumn::new("deleted_at"),
+                    ],
+                    kind: IndexKind::Unique,
+                    method: None,
+                    comment: None,
                 },
             ],
             fk_ops: vec![],
@@ -1059,6 +1147,78 @@ mod alter_tests {
                 "ALTER TABLE `db`.`users` ADD UNIQUE INDEX `uk_tenant_email` (`tenant_id`, `email`, `deleted_at`)",
             ]
         );
+    }
+
+    #[test]
+    fn index_create_emits_desc_using_comment_and_fulltext() {
+        let change = StructureChange {
+            column_ops: Vec::new(),
+            index_ops: vec![
+                IndexOp::Create {
+                    name: "idx_created".into(),
+                    columns: vec![IndexColumn::with_order("created_at", IndexOrder::Desc)],
+                    kind: IndexKind::Index,
+                    method: Some("BTREE".into()),
+                    comment: Some("by time".into()),
+                },
+                IndexOp::Create {
+                    name: "ft_body".into(),
+                    columns: vec![IndexColumn::new("body")],
+                    kind: IndexKind::Fulltext,
+                    method: None,
+                    comment: None,
+                },
+            ],
+            fk_ops: vec![],
+        };
+        let sqls = alter(&change);
+        assert_eq!(
+            sqls[0],
+            "ALTER TABLE `db`.`users` ADD INDEX `idx_created` (`created_at` DESC) USING BTREE COMMENT 'by time'"
+        );
+        assert_eq!(
+            sqls[1],
+            "ALTER TABLE `db`.`users` ADD FULLTEXT INDEX `ft_body` (`body`)"
+        );
+    }
+
+    #[test]
+    fn aggregate_mysql_indexes_maps_primary_fulltext_and_desc() {
+        let rows = vec![
+            (
+                "PRIMARY".into(),
+                "id".into(),
+                Some(0),
+                Some("BTREE".into()),
+                Some("A".into()),
+                Some(String::new()),
+                Some(1),
+            ),
+            (
+                "ft_body".into(),
+                "body".into(),
+                Some(1),
+                Some("FULLTEXT".into()),
+                Some("A".into()),
+                Some("search".into()),
+                Some(1),
+            ),
+            (
+                "idx_t".into(),
+                "t".into(),
+                Some(1),
+                Some("BTREE".into()),
+                Some("D".into()),
+                Some(String::new()),
+                Some(1),
+            ),
+        ];
+        let indexes = aggregate_mysql_indexes(rows);
+        assert_eq!(indexes[0].kind, IndexKind::Primary);
+        assert_eq!(indexes[0].method.as_deref(), Some("BTREE"));
+        assert_eq!(indexes[1].kind, IndexKind::Fulltext);
+        assert_eq!(indexes[1].comment.as_deref(), Some("search"));
+        assert_eq!(indexes[2].columns[0].order, IndexOrder::Desc);
     }
 
     #[test]

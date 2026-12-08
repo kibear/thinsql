@@ -169,8 +169,10 @@ fn mysql_end_to_end() {
 
     let indexes = provider.list_indexes(&table).expect("list_indexes");
     assert!(
-        indexes.iter().any(|i| i.name == "PRIMARY" && i.unique),
-        "应识别出唯一主键索引: {indexes:?}"
+        indexes
+            .iter()
+            .any(|i| i.name == "PRIMARY" && i.kind == thinsql_core::IndexKind::Primary),
+        "应识别出主键索引: {indexes:?}"
     );
 
     let fks = provider
@@ -524,8 +526,13 @@ fn structure_editor_round_trip() {
         column_ops: Vec::new(),
         index_ops: vec![IndexOp::Create {
             name: "idx_compound".into(),
-            columns: vec!["name".into(), "note".into()],
-            unique: true,
+            columns: vec![
+                thinsql_core::IndexColumn::new("name"),
+                thinsql_core::IndexColumn::new("note"),
+            ],
+            kind: thinsql_core::IndexKind::Unique,
+            method: None,
+            comment: None,
         }],
         fk_ops: Vec::new(),
     };
@@ -542,8 +549,16 @@ fn structure_editor_round_trip() {
         .iter()
         .find(|idx| idx.name == "idx_compound")
         .expect("组合索引应出现在索引元数据里");
-    assert_eq!(created.columns, vec!["name", "note"], "组合索引列顺序应保持");
-    assert!(created.unique, "组合唯一索引应回读为唯一");
+    assert_eq!(
+        created
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["name", "note"],
+        "组合索引列顺序应保持"
+    );
+    assert!(created.is_unique(), "组合唯一索引应回读为唯一");
 
     run(&mut provider, &format!("DROP DATABASE {DB}"));
     provider.disconnect().expect("断开连接");

@@ -19,9 +19,9 @@ use thinsql_core::edit::{build_sqls, build_structure_sql};
 use thinsql_core::export;
 use thinsql_core::history::{History, HistoryEntry, now_ms};
 use thinsql_core::model::{
-    ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, FkOp, ForeignKeyMeta, IndexMeta,
-    IndexOp, ObjectKind, ObjectMeta, Page, QueryResult, RowChange, StructureChange, TableMeta,
-    TableRef, table_order_clause, table_preview_sql,
+    ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, FkOp, ForeignKeyMeta,
+    IndexColumn, IndexKind, IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page, QueryResult,
+    RowChange, StructureChange, TableMeta, TableRef, table_order_clause, table_preview_sql,
 };
 use thinsql_core::favorites::Favorites;
 use thinsql_core::saved_queries::{SavedQueries, SavedQuery, new_saved_query_id};
@@ -1230,28 +1230,42 @@ impl AppState {
         &mut self,
         tab_id: TabId,
         name: String,
-        columns: Vec<String>,
-        unique: bool,
+        columns: Vec<IndexColumn>,
+        kind: IndexKind,
+        method: Option<String>,
+        comment: Option<String>,
     ) {
-        if self.is_structure_read_only(tab_id) || columns.is_empty() {
+        if self.is_structure_read_only(tab_id)
+            || columns.is_empty()
+            || kind == IndexKind::Primary
+        {
             return;
         }
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.structure_changes.index_ops.push(IndexOp::Create {
                 name,
                 columns,
-                unique,
+                kind,
+                method,
+                comment,
             });
             tab.structure_rev += 1;
         }
     }
 
-    /// 删除索引：已有索引生成 DROP，刚新增还未提交的直接撤销。
+    /// 删除索引：已有索引生成 DROP，刚新增还未提交的直接撤销。PRIMARY 不可删。
     pub fn structure_remove_index(&mut self, tab_id: TabId, name: &str) {
         if self.is_structure_read_only(tab_id) {
             return;
         }
         if let Some(tab) = self.tab_mut(tab_id) {
+            if tab
+                .structure_indexes
+                .iter()
+                .any(|idx| idx.name == name && idx.kind == IndexKind::Primary)
+            {
+                return;
+            }
             let pending = tab
                 .structure_changes
                 .index_ops
@@ -1274,10 +1288,15 @@ impl AppState {
         tab_id: TabId,
         old_name: &str,
         name: String,
-        columns: Vec<String>,
-        unique: bool,
+        columns: Vec<IndexColumn>,
+        kind: IndexKind,
+        method: Option<String>,
+        comment: Option<String>,
     ) {
-        if self.is_structure_read_only(tab_id) || columns.is_empty() {
+        if self.is_structure_read_only(tab_id)
+            || columns.is_empty()
+            || kind == IndexKind::Primary
+        {
             return;
         }
         let Some(tab) = self.tab_mut(tab_id) else {
@@ -1295,8 +1314,14 @@ impl AppState {
                 IndexOp::Create {
                     name: n,
                     columns: c,
-                    unique: u,
-                } if n == &name && c == &columns && *u == unique
+                    kind: k,
+                    method: m,
+                    comment: cm,
+                } if n == &name
+                    && c == &columns
+                    && *k == kind
+                    && m == &method
+                    && cm == &comment
             );
             if unchanged {
                 return;
@@ -1304,7 +1329,9 @@ impl AppState {
             tab.structure_changes.index_ops[ix] = IndexOp::Create {
                 name,
                 columns,
-                unique,
+                kind,
+                method,
+                comment,
             };
             tab.structure_rev += 1;
             return;
@@ -1313,7 +1340,15 @@ impl AppState {
         let Some(original) = tab.structure_indexes.iter().find(|idx| idx.name == old_name) else {
             return;
         };
-        if original.name == name && original.columns == columns && original.unique == unique {
+        if original.kind == IndexKind::Primary {
+            return;
+        }
+        if original.name == name
+            && original.columns == columns
+            && original.kind == kind
+            && original.method == method
+            && original.comment == comment
+        {
             return;
         }
 
@@ -1330,7 +1365,9 @@ impl AppState {
         tab.structure_changes.index_ops.push(IndexOp::Create {
             name,
             columns,
-            unique,
+            kind,
+            method,
+            comment,
         });
         tab.structure_rev += 1;
     }
@@ -1378,6 +1415,85 @@ impl AppState {
             }
             tab.structure_rev += 1;
         }
+    }
+
+    /// 修改外键：未提交的 Create 原地替换；已有外键折叠为 Drop(旧名)+Create(新定义)。
+    pub fn structure_update_fk(
+        &mut self,
+        tab_id: TabId,
+        old_name: &str,
+        name: String,
+        columns: Vec<String>,
+        ref_table: String,
+        ref_columns: Vec<String>,
+    ) {
+        if self.is_structure_read_only(tab_id)
+            || columns.is_empty()
+            || ref_table.trim().is_empty()
+            || ref_columns.is_empty()
+        {
+            return;
+        }
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return;
+        };
+
+        let pending = tab
+            .structure_changes
+            .fk_ops
+            .iter()
+            .position(|op| matches!(op, FkOp::Create { name: n, .. } if n == old_name));
+        if let Some(ix) = pending {
+            let unchanged = matches!(
+                &tab.structure_changes.fk_ops[ix],
+                FkOp::Create {
+                    name: n,
+                    columns: c,
+                    ref_table: rt,
+                    ref_columns: rc,
+                } if n == &name && c == &columns && rt == &ref_table && rc == &ref_columns
+            );
+            if unchanged {
+                return;
+            }
+            tab.structure_changes.fk_ops[ix] = FkOp::Create {
+                name,
+                columns,
+                ref_table,
+                ref_columns,
+            };
+            tab.structure_rev += 1;
+            return;
+        }
+
+        let Some(original) = tab.structure_fks.iter().find(|fk| fk.name == old_name) else {
+            return;
+        };
+        if original.name == name
+            && original.columns == columns
+            && original.ref_table == ref_table
+            && original.ref_columns == ref_columns
+        {
+            return;
+        }
+
+        let has_drop = tab
+            .structure_changes
+            .fk_ops
+            .iter()
+            .any(|op| matches!(op, FkOp::Drop { name: n } if n == old_name));
+        if !has_drop {
+            tab.structure_changes.fk_ops.push(FkOp::Drop {
+                name: old_name.to_string(),
+            });
+        }
+        tab.structure_changes.fk_ops.push(FkOp::Create {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+        });
+        tab.structure_rev += 1;
     }
 
     pub fn structure_discard(&mut self, tab_id: TabId) {
@@ -3439,8 +3555,10 @@ mod tests {
     use thinsql_core::config::AppConfig;
     use thinsql_core::history::History;
     use thinsql_core::model::{
-        ColumnSpec, ConnectionConfig, DriverKind, IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page,
-        QueryResult, RowChange, SchemaMeta, TableKind, TableMeta, TableRef,
+        ColumnSpec, ConnectionConfig, DriverKind, FkOp, ForeignKeyMeta, IndexColumn, IndexKind,
+        IndexMeta, IndexOp,
+        ObjectKind, ObjectMeta, Page, QueryResult, RowChange, SchemaMeta, TableKind, TableMeta,
+        TableRef,
     };
     use thinsql_core::favorites::Favorites;
     use thinsql_core::saved_queries::SavedQueries;
@@ -4498,8 +4616,10 @@ mod tests {
         tab.structure = Some(TableRef::new(Some("db".into()), "users"));
         tab.structure_indexes = vec![IndexMeta {
             name: name.into(),
-            columns: vec!["id".into()],
-            unique: false,
+            columns: vec![IndexColumn::new("id")],
+            kind: IndexKind::Index,
+            method: None,
+            comment: None,
         }];
         tab.structure_specs.push(ColumnSpec {
             name: "id".into(),
@@ -4526,8 +4646,10 @@ mod tests {
             tab,
             "idx_a",
             "idx_b".into(),
-            vec!["id".into()],
-            true,
+            vec![IndexColumn::new("id")],
+            IndexKind::Unique,
+            None,
+            None,
         );
 
         assert_eq!(
@@ -4538,8 +4660,10 @@ mod tests {
                 },
                 IndexOp::Create {
                     name: "idx_b".into(),
-                    columns: vec!["id".into()],
-                    unique: true,
+                    columns: vec![IndexColumn::new("id")],
+                    kind: IndexKind::Unique,
+                    method: None,
+                    comment: None,
                 },
             ]
         );
@@ -4549,22 +4673,33 @@ mod tests {
     fn structure_update_index_replaces_pending_create() {
         let mut state = test_state(vec![conn("c1")]);
         let tab = structure_tab_with_index(&mut state, "idx_a");
-        state.structure_add_index(tab, "idx_new".into(), vec!["id".into()], false);
+        state.structure_add_index(
+            tab,
+            "idx_new".into(),
+            vec![IndexColumn::new("id")],
+            IndexKind::Index,
+            None,
+            None,
+        );
 
         state.structure_update_index(
             tab,
             "idx_new",
             "idx_new2".into(),
-            vec!["id".into()],
-            true,
+            vec![IndexColumn::new("id")],
+            IndexKind::Unique,
+            None,
+            None,
         );
 
         assert_eq!(
             state.tab(tab).unwrap().structure_changes.index_ops,
             vec![IndexOp::Create {
                 name: "idx_new2".into(),
-                columns: vec!["id".into()],
-                unique: true,
+                columns: vec![IndexColumn::new("id")],
+                kind: IndexKind::Unique,
+                method: None,
+                comment: None,
             }]
         );
     }
@@ -4579,11 +4714,120 @@ mod tests {
             tab,
             "idx_a",
             "idx_a".into(),
-            vec!["id".into()],
-            false,
+            vec![IndexColumn::new("id")],
+            IndexKind::Index,
+            None,
+            None,
         );
 
         assert!(state.tab(tab).unwrap().structure_changes.index_ops.is_empty());
+        assert_eq!(state.tab(tab).unwrap().structure_rev, rev);
+    }
+
+    fn structure_tab_with_fk(state: &mut AppState, name: &str) -> TabId {
+        state.conns[0].cfg.read_only = false;
+        let mut tab = QueryTab::new(1, "结构".into(), Some("c1".into()), Some("db".into()));
+        tab.structure = Some(TableRef::new(Some("db".into()), "orders"));
+        tab.structure_fks = vec![ForeignKeyMeta {
+            name: name.into(),
+            columns: vec!["user_id".into()],
+            ref_table: "users".into(),
+            ref_columns: vec!["id".into()],
+        }];
+        tab.structure_specs.push(ColumnSpec {
+            name: "user_id".into(),
+            data_type: "int".into(),
+            length: None,
+            nullable: false,
+            primary_key: false,
+            default: None,
+            comment: None,
+            charset: None,
+            collation: None,
+            auto_increment: false,
+        });
+        state.tabs.push(tab);
+        1
+    }
+
+    #[test]
+    fn structure_update_fk_drops_and_recreates_existing() {
+        let mut state = test_state(vec![conn("c1")]);
+        let tab = structure_tab_with_fk(&mut state, "fk_user");
+
+        state.structure_update_fk(
+            tab,
+            "fk_user",
+            "fk_owner".into(),
+            vec!["user_id".into()],
+            "owners".into(),
+            vec!["id".into()],
+        );
+
+        assert_eq!(
+            state.tab(tab).unwrap().structure_changes.fk_ops,
+            vec![
+                FkOp::Drop {
+                    name: "fk_user".into()
+                },
+                FkOp::Create {
+                    name: "fk_owner".into(),
+                    columns: vec!["user_id".into()],
+                    ref_table: "owners".into(),
+                    ref_columns: vec!["id".into()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn structure_update_fk_replaces_pending_create() {
+        let mut state = test_state(vec![conn("c1")]);
+        let tab = structure_tab_with_fk(&mut state, "fk_user");
+        state.structure_add_fk(
+            tab,
+            "fk_new".into(),
+            vec!["user_id".into()],
+            "users".into(),
+            vec!["id".into()],
+        );
+
+        state.structure_update_fk(
+            tab,
+            "fk_new",
+            "fk_new2".into(),
+            vec!["user_id".into()],
+            "accounts".into(),
+            vec!["id".into()],
+        );
+
+        assert_eq!(
+            state.tab(tab).unwrap().structure_changes.fk_ops,
+            vec![FkOp::Create {
+                name: "fk_new2".into(),
+                columns: vec!["user_id".into()],
+                ref_table: "accounts".into(),
+                ref_columns: vec!["id".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn structure_update_fk_noops_when_unchanged() {
+        let mut state = test_state(vec![conn("c1")]);
+        let tab = structure_tab_with_fk(&mut state, "fk_user");
+        let rev = state.tab(tab).unwrap().structure_rev;
+
+        state.structure_update_fk(
+            tab,
+            "fk_user",
+            "fk_user".into(),
+            vec!["user_id".into()],
+            "users".into(),
+            vec!["id".into()],
+        );
+
+        assert!(state.tab(tab).unwrap().structure_changes.fk_ops.is_empty());
         assert_eq!(state.tab(tab).unwrap().structure_rev, rev);
     }
 
