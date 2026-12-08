@@ -12,6 +12,7 @@ use gpui_kit::component::Selectable;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -26,6 +27,7 @@ use crate::actions::{
     self, CancelQuery, ExplainAnalyze, FormatSql, RunAllQueries, RunQuery, SaveQuery,
 };
 use crate::i18n::{t, tr};
+use crate::ui_icons::named_icon;
 use crate::panels::editor::{create_editor, create_sql_viewer, full_sql, set_editor_sql, sql_to_run};
 use crate::panels::results::ResultsView;
 use crate::panels::save_query_dialog::open_save_query_dialog;
@@ -971,9 +973,11 @@ impl WorkspacePanel {
                 div()
                     .id(("close-tab", id))
                     .px_1()
-                    .text_xs()
-                    .text_color(muted_foreground)
-                    .child("×")
+                    .child(
+                        Icon::new(IconName::Close)
+                            .xsmall()
+                            .text_color(muted_foreground),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_tab(id, window, cx);
                     })),
@@ -987,7 +991,8 @@ impl WorkspacePanel {
         strip.child(
             Button::new("new-query-tab")
                 .ghost()
-                .label("＋")
+                .icon(IconName::Plus)
+                .tooltip(t("新建查询"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_query_tab(window, cx);
                 })),
@@ -1010,6 +1015,7 @@ impl WorkspacePanel {
             )
             .child(
                 Button::new("empty-new-query")
+                    .icon(IconName::Plus)
                     .label(t("新建查询"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_query_tab(window, cx);
@@ -1178,6 +1184,7 @@ impl WorkspacePanel {
                     Button::new(("obj-data", id))
                         .ghost()
                         .selected(object_pane == ObjectPane::Data)
+                        .icon(named_icon(gpui_kit::assets::IconName::Table))
                         .label(t("数据"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.update(cx, |s, cx| {
@@ -1190,6 +1197,7 @@ impl WorkspacePanel {
                     Button::new(("obj-struct", id))
                         .ghost()
                         .selected(object_pane == ObjectPane::Structure)
+                        .icon(named_icon(gpui_kit::assets::IconName::Braces))
                         .label(t("结构"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.state.update(cx, |s, cx| {
@@ -1203,6 +1211,7 @@ impl WorkspacePanel {
                     Button::new(("obj-ddl", id))
                         .ghost()
                         .selected(object_pane == ObjectPane::Ddl)
+                        .icon(named_icon(gpui_kit::assets::IconName::Code))
                         .label("DDL")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.state.update(cx, |s, cx| {
@@ -1216,6 +1225,7 @@ impl WorkspacePanel {
                 .child(
                     Button::new(("to-query", id))
                         .ghost()
+                        .icon(IconName::SquareTerminal)
                         .label(t("转为查询"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.convert_table_to_query(id, window, cx);
@@ -1307,21 +1317,25 @@ impl WorkspacePanel {
             .child(
                 Button::new(("run", id))
                     .primary()
+                    .icon(IconName::Play)
                     .label(t("执行"))
                     .on_click(cx.listener(move |this, _, _, cx| this.execute_tab(id, false, cx))),
             )
             .child(
                 Button::new(("run-all", id))
+                    .icon(IconName::Play)
                     .label(t("执行所有"))
                     .on_click(cx.listener(move |this, _, _, cx| this.execute_tab(id, true, cx))),
             )
             .child(
                 Button::new(("cancel", id))
+                    .icon(IconName::CircleX)
                     .label(t("取消"))
                     .on_click(cx.listener(move |this, _, _, cx| this.cancel_tab(id, cx))),
             )
             .child(
                 Button::new(("save-query", id))
+                    .icon(named_icon(gpui_kit::assets::IconName::Save))
                     .label(t("保存"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let (sql, force_new) = {
@@ -1351,7 +1365,8 @@ impl WorkspacePanel {
             .child(
                 Button::new(("save-query-as", id))
                     .ghost()
-                    .label(t("另存为"))
+                    .icon(named_icon(gpui_kit::assets::IconName::FileDown))
+                    .tooltip(t("另存为"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let sql = this
                             .views
@@ -1365,7 +1380,8 @@ impl WorkspacePanel {
             .child(
                 Button::new(("export-sql-file", id))
                     .ghost()
-                    .label(t("导出到文件…"))
+                    .icon(named_icon(gpui_kit::assets::IconName::Download))
+                    .tooltip(t("导出到文件…"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let sql = this
                             .views
@@ -1382,7 +1398,8 @@ impl WorkspacePanel {
             .child(
                 Button::new(("format-sql", id))
                     .ghost()
-                    .label(t("格式化"))
+                    .icon(named_icon(gpui_kit::assets::IconName::Wand))
+                    .tooltip(t("格式化"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let Some(editor) = this.views.get(&id).and_then(|v| v.editor.clone()) else {
                             return;
@@ -1395,7 +1412,12 @@ impl WorkspacePanel {
             .child(
                 Button::new(("layout-toggle", id))
                     .ghost()
-                    .label(if editor_layout == EditorLayout::Horizontal {
+                    .icon(if editor_layout == EditorLayout::Horizontal {
+                        IconName::PanelBottom
+                    } else {
+                        IconName::PanelRight
+                    })
+                    .tooltip(if editor_layout == EditorLayout::Horizontal {
                         t("上下布局")
                     } else {
                         t("左右布局")
@@ -1410,6 +1432,7 @@ impl WorkspacePanel {
             .child(
                 Button::new(("explain", id))
                     .ghost()
+                    .icon(IconName::Info)
                     .label("EXPLAIN")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.run_explain(id, false, cx);
@@ -1418,6 +1441,7 @@ impl WorkspacePanel {
             .child(
                 Button::new(("explain-analyze", id))
                     .ghost()
+                    .icon(IconName::Search)
                     .label(t("分析"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.run_explain(id, true, cx);
@@ -1426,6 +1450,7 @@ impl WorkspacePanel {
             .child(
                 Button::new(("txn-begin", id))
                     .ghost()
+                    .icon(IconName::Play)
                     .label(if in_transaction {
                         t("事务中")
                     } else {
@@ -1442,6 +1467,7 @@ impl WorkspacePanel {
             .child(
                 Button::new(("txn-commit", id))
                     .ghost()
+                    .icon(IconName::Check)
                     .label("COMMIT")
                     .disabled(!in_transaction || read_only)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1454,6 +1480,7 @@ impl WorkspacePanel {
             .child(
                 Button::new(("txn-rollback", id))
                     .ghost()
+                    .icon(IconName::Undo)
                     .label("ROLLBACK")
                     .disabled(!in_transaction || read_only)
                     .on_click(cx.listener(move |this, _, _, cx| {

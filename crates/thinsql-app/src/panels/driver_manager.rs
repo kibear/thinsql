@@ -6,6 +6,7 @@ use gpui_kit::base::StyledExt;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::IconName;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -16,6 +17,7 @@ use thinsql_core::{
 
 use crate::i18n::{t, tr};
 use crate::state::AppState;
+use crate::ui_icons::named_icon;
 
 struct DriverManagerForm {
     entries: Vec<DriverEntry>,
@@ -122,6 +124,7 @@ impl Render for DriverManagerForm {
                     el.child(
                         Button::new(SharedString::from(format!("uninstall-{id}")))
                             .ghost()
+                            .icon(named_icon(gpui_kit::assets::IconName::Trash))
                             .label(t("卸载"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 match uninstall(&id, &drivers_dir()) {
@@ -249,6 +252,7 @@ pub fn open_driver_manager(state: Entity<AppState>, window: &mut Window, cx: &mu
                 DialogFooter::new()
                     .child(
                         Button::new("import-driver-zip")
+                            .icon(named_icon(gpui_kit::assets::IconName::Upload))
                             .label(t("导入 ZIP…"))
                             .on_click({
                                 let form = form.clone();
@@ -261,7 +265,8 @@ pub fn open_driver_manager(state: Entity<AppState>, window: &mut Window, cx: &mu
                     .child(
                         Button::new("refresh-drivers")
                             .ghost()
-                            .label(t("刷新"))
+                            .icon(IconName::RefreshCw)
+                            .tooltip(t("刷新"))
                             .on_click({
                                 let form = form.clone();
                                 move |_, _, app| {
@@ -275,6 +280,7 @@ pub fn open_driver_manager(state: Entity<AppState>, window: &mut Window, cx: &mu
                     .child(
                         Button::new("close-driver-manager")
                             .primary()
+                            .icon(IconName::Close)
                             .label(t("关闭"))
                             .on_click(|_, window, app| window.close_dialog(app)),
                     ),

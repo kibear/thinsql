@@ -3,6 +3,7 @@ use std::sync::Arc;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
+use thinsql_app::app_assets::AppAssets;
 use thinsql_app::shell::Shell;
 use thinsql_app::{perf, single_instance, theme};
 #[cfg(target_os = "linux")]
@@ -71,9 +72,10 @@ fn main() {
 
     // 图标是 SVG 资源，必须注册 AssetSource，否则 IconName 全部画不出来
     // （弹窗右上角的关闭按钮就是因此“看不见”）。
+    // AppAssets = 默认 101 + 白名单 ExtraIcons（Database/Table/Save 等）。
     let settings = config.settings.clone();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             thinsql_app::actions::init(cx);

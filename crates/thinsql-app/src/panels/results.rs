@@ -31,6 +31,7 @@ use crate::state::{
     AppState, CopyFormat, EditTarget, ExportFormat, RowPendingKind, StatementStatus, TabId,
     pending_cell_value, pending_inserts, row_pending_kind,
 };
+use crate::ui_icons::named_icon;
 
 pub struct ResultDelegate {
     state: Entity<AppState>,
@@ -864,6 +865,7 @@ impl Render for ResultsView {
                         )
                         .child(
                             Button::new(("filter-apply", self.tab))
+                                .icon(IconName::Check)
                                 .label(t("应用"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let filter = this.filter_input.read(cx).value().to_string();
@@ -875,6 +877,7 @@ impl Render for ResultsView {
                         )
                         .child(
                             Button::new(("filter-clear", self.tab))
+                                .icon(IconName::Close)
                                 .label(t("清除"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let pending = this.state.read(cx).tab(this.tab).is_some_and(
@@ -894,6 +897,7 @@ impl Render for ResultsView {
                         .child(
                             Button::new(("table-sort", self.tab))
                                 .ghost()
+                                .icon(IconName::SortAscending)
                                 .label(t("排序"))
                                 .dropdown_menu({
                                     let state = self.state.clone();
@@ -939,6 +943,7 @@ impl Render for ResultsView {
                         )
                         .child(
                             Button::new(("table-refresh", self.tab))
+                                .icon(IconName::RefreshCw)
                                 .label(t("刷新"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.update(cx, |state, cx| {
@@ -949,6 +954,7 @@ impl Render for ResultsView {
                         )
                         .child(
                             Button::new(("table-insert", self.tab))
+                                .icon(IconName::Plus)
                                 .label(t("新增行"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let result = this.state.update(cx, |state, cx| {
@@ -975,17 +981,21 @@ impl Render for ResultsView {
                     .when(has_more, |bar| {
                         let state = self.state.clone();
                         let tab = self.tab;
-                        bar.child(Button::new(("load-more", tab)).label(t("加载更多")).on_click(
-                            move |_, _, app| {
-                                state.update(app, |s, cx| {
-                                    s.load_more(tab);
-                                    cx.notify();
-                                });
-                            },
-                        ))
+                        bar.child(
+                            Button::new(("load-more", tab))
+                                .icon(named_icon(gpui_kit::assets::IconName::Download))
+                                .label(t("加载更多"))
+                                .on_click(move |_, _, app| {
+                                    state.update(app, |s, cx| {
+                                        s.load_more(tab);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
                     })
                     .child(
                         Button::new(("export", self.tab))
+                            .icon(named_icon(gpui_kit::assets::IconName::Download))
                             .label(t("导出"))
                             .dropdown_menu(Self::export_menu(self.state.clone(), self.tab)),
                     )
@@ -1120,22 +1130,28 @@ impl ResultsView {
                     )
                     .child(
                         Button::new("toggle-preview")
+                            .icon(named_icon(gpui_kit::assets::IconName::Code))
                             .label("SQL")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_preview = !this.show_preview;
                                 cx.notify();
                             })),
                     )
-                    .child(Button::new("commit").primary().label(t("提交")).on_click(
-                        move |_, _, app| {
-                            commit_state.update(app, |state, cx| {
-                                state.commit_changes(tab);
-                                cx.notify();
-                            });
-                        },
-                    ))
+                    .child(
+                        Button::new("commit")
+                            .primary()
+                            .icon(IconName::Check)
+                            .label(t("提交"))
+                            .on_click(move |_, _, app| {
+                                commit_state.update(app, |state, cx| {
+                                    state.commit_changes(tab);
+                                    cx.notify();
+                                });
+                            }),
+                    )
                     .child(
                         Button::new("discard")
+                            .icon(IconName::Undo)
                             .label(t("回滚"))
                             .on_click(move |_, _, app| {
                                 discard_state.update(app, |state, cx| {

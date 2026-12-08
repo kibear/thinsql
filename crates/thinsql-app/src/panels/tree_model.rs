@@ -146,11 +146,8 @@ pub fn build_items(
         let conn_kinds = navigator_kinds_for_conn(conn);
         let conn_id = conn_node_id(&conn.cfg.id);
         let conn_hit = filtering && hit(&query, &conn.cfg.name);
-        let label = if favorites.contains_connection(&conn.cfg.id) {
-            format!("★ {}", conn.cfg.name)
-        } else {
-            conn.cfg.name.clone()
-        };
+        // 收藏星在侧栏渲染层用 Icon 画，label 只保留连接名
+        let label = conn.cfg.name.clone();
         let mut root = TreeItem::new(conn_id.clone(), label).expanded(if filtering {
             true
         } else {
@@ -210,18 +207,8 @@ pub fn build_items(
                             for name in visible {
                                 let id =
                                     object_node_id(&conn.cfg.id, schema, kind, &name);
-                                let table = thinsql_core::model::TableRef::new(
-                                    Some(schema.clone()),
-                                    name.clone(),
-                                );
-                                let label = if favorites
-                                    .contains_table(&conn.cfg.id, &table)
-                                {
-                                    format!("★ {name}")
-                                } else {
-                                    name
-                                };
-                                kind_node = kind_node.child(TreeItem::new(id, label));
+                                // 收藏星在侧栏渲染层用 Icon 画，label 只保留对象名
+                                kind_node = kind_node.child(TreeItem::new(id, name));
                             }
                         }
                     }

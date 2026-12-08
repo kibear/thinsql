@@ -8,6 +8,7 @@ use gpui_kit::component::Selectable;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -23,6 +24,7 @@ use crate::panels::connection_dialog::{open_connection_dialog, open_delete_conne
 use crate::panels::tree_model::{NodeRef, build_items, object_node_id, parse_node};
 use crate::panels::workspace::WorkspacePanel;
 use crate::state::{AppState, ConnStatus, QueryTab};
+use crate::ui_icons::{driver_brand_icon, named_icon, object_kind_icon, schema_icon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarMode {
@@ -133,11 +135,29 @@ impl SidebarPanel {
             let workspace = workspace.clone();
             let theme = cx.theme();
             let app = state.read(cx);
-            let conn_status = match &node {
-                Some(NodeRef::Conn(conn_id)) => app.entry(conn_id).map(|entry| entry.status.clone()),
+            let conn_entry = match &node {
+                Some(NodeRef::Conn(conn_id)) => app.entry(conn_id),
                 _ => None,
             };
+            let conn_status = conn_entry.map(|entry| entry.status.clone());
             let (active_conn, active_schema) = active_schema_marker(app.active());
+
+            let favorited = match &node {
+                Some(NodeRef::Conn(conn_id)) => app.favorites.contains_connection(conn_id),
+                Some(NodeRef::Object {
+                    conn,
+                    schema,
+                    kind,
+                    name,
+                }) if kind.is_relation() => {
+                    let table = thinsql_core::model::TableRef::new(
+                        Some(schema.clone()),
+                        name.clone(),
+                    );
+                    app.favorites.contains_table(conn, &table)
+                }
+                _ => false,
+            };
 
             let mut label = div().text_sm().child(entry.item().label.clone());
             if !matches!(node, Some(NodeRef::Conn(_))) {
@@ -145,27 +165,59 @@ impl SidebarPanel {
             }
 
             // 树只提供扁平行，缩进与展开指示由渲染方负责
-            let chevron = if entry.is_folder() {
-                if entry.is_expanded() { "▾" } else { "▸" }
+            let chevron_el = if entry.is_folder() {
+                let name = if entry.is_expanded() {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                Icon::new(name)
+                    .small()
+                    .text_color(theme.muted_foreground)
+                    .into_any_element()
             } else {
-                ""
+                div().w_3().into_any_element()
             };
+
+            let type_icon = match &node {
+                Some(NodeRef::Conn(_)) => conn_entry
+                    .map(|e| driver_brand_icon(e.cfg.kind).into_any_element())
+                    .unwrap_or_else(|| div().w(px(14.)).into_any_element()),
+                Some(NodeRef::Schema { .. }) => {
+                    named_icon(schema_icon()).into_any_element()
+                }
+                Some(NodeRef::Kind { kind, .. }) | Some(NodeRef::Object { kind, .. }) => {
+                    named_icon(object_kind_icon(*kind)).into_any_element()
+                }
+                None => div().w(px(14.)).into_any_element(),
+            };
+
             let mut row = div()
                 .h_flex()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .pl(px(12. * entry.depth() as f32))
+                .child(div().w_3().flex_shrink_0().child(chevron_el))
                 .child(
                     div()
-                        .w_3()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(chevron),
+                        .w(px(14.))
+                        .h(px(14.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(type_icon),
                 );
+            if favorited {
+                row = row.child(
+                    Icon::new(IconName::Star)
+                        .xsmall()
+                        .text_color(theme.warning),
+                );
+            }
             if let Some(status) = conn_status {
                 let color = Self::conn_status_color(&status, theme);
                 row = row
-                    .child(div().w_2().h_2().rounded_full().bg(color))
+                    .child(div().w_2().h_2().rounded_full().flex_shrink_0().bg(color))
                     .child(label);
             } else if matches!(
                 &node,
@@ -175,7 +227,14 @@ impl SidebarPanel {
             ) {
                 // 当前库：与已连接相同的绿色点
                 row = row
-                    .child(div().w_2().h_2().rounded_full().bg(theme.success))
+                    .child(
+                        div()
+                            .w_2()
+                            .h_2()
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(theme.success),
+                    )
                     .child(label);
             } else {
                 row = row.child(label);
@@ -444,6 +503,7 @@ impl Render for SidebarPanel {
                 Button::new("mode-schema")
                     .ghost()
                     .selected(self.mode == SidebarMode::Schema)
+                    .icon(IconName::Folder)
                     .label(t("结构"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.mode = SidebarMode::Schema;
@@ -454,6 +514,7 @@ impl Render for SidebarPanel {
                 Button::new("mode-saved")
                     .ghost()
                     .selected(self.mode == SidebarMode::Saved)
+                    .icon(IconName::FileText)
                     .label(t("查询"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.mode = SidebarMode::Saved;
@@ -464,6 +525,7 @@ impl Render for SidebarPanel {
                 Button::new("mode-history")
                     .ghost()
                     .selected(self.mode == SidebarMode::History)
+                    .icon(named_icon(gpui_kit::assets::IconName::Clock))
                     .label(t("历史"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.mode = SidebarMode::History;
@@ -498,7 +560,10 @@ impl Render for SidebarPanel {
                     .py_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(Input::new(&self.search))
+                    .child(
+                        Input::new(&self.search)
+                            .prefix(Icon::new(IconName::Search).small()),
+                    )
                     .child(mode_switch),
             )
             .child(content)

@@ -5,6 +5,7 @@
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::IconName;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::TitleBar;
@@ -12,6 +13,7 @@ use gpui_kit::*;
 
 use crate::actions::{self, NewQuery};
 use crate::i18n::{t, tr};
+use crate::ui_icons::named_icon;
 use crate::panels::connection_dialog::open_connection_dialog;
 use crate::panels::driver_manager::open_driver_manager;
 use crate::panels::settings_dialog::open_settings_dialog;
@@ -67,13 +69,17 @@ impl Shell {
                 .items_center()
                 .gap_2()
                 .w_full()
-                .child(Button::new("new-connection").label(t("新建连接")).on_click(
-                    move |_, window, app| {
-                        open_connection_dialog(dialog_state.clone(), None, window, app);
-                    },
-                ))
+                .child(
+                    Button::new("new-connection")
+                        .icon(named_icon(gpui_kit::assets::IconName::Plug))
+                        .label(t("新建连接"))
+                        .on_click(move |_, window, app| {
+                            open_connection_dialog(dialog_state.clone(), None, window, app);
+                        }),
+                )
                 .child(
                     Button::new("new-query")
+                        .icon(IconName::SquareTerminal)
                         .label(t("新建查询"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.workspace.update(cx, |workspace, cx| {
@@ -84,7 +90,8 @@ impl Shell {
                 .child(
                     Button::new("refresh-connection")
                         .ghost()
-                        .label(t("刷新"))
+                        .icon(IconName::RefreshCw)
+                        .tooltip(t("刷新"))
                         .disabled(!can_refresh)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let Some(id) = active_conn.clone() else {
@@ -100,16 +107,21 @@ impl Shell {
                 .child(
                     Button::new("open-drivers")
                         .ghost()
-                        .label(t("驱动管理"))
+                        .icon(IconName::HardDrive)
+                        .tooltip(t("驱动管理"))
                         .on_click(move |_, window, app| {
                             open_driver_manager(drivers_state.clone(), window, app);
                         }),
                 )
-                .child(Button::new("open-settings").ghost().label(t("设置")).on_click(
-                    move |_, window, app| {
-                        open_settings_dialog(settings_state.clone(), window, app);
-                    },
-                ))
+                .child(
+                    Button::new("open-settings")
+                        .ghost()
+                        .icon(IconName::Settings)
+                        .tooltip(t("设置"))
+                        .on_click(move |_, window, app| {
+                            open_settings_dialog(settings_state.clone(), window, app);
+                        }),
+                )
                 .child(
                     div()
                         .text_xs()

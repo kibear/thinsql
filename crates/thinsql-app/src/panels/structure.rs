@@ -7,6 +7,7 @@ use gpui_kit::base::StyledExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::Disableable;
+use gpui_kit::component::IconName;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::IndexPath;
@@ -24,6 +25,7 @@ use thinsql_core::model::{ColumnSpec, DriverKind, FkOp, IndexMeta};
 use crate::i18n::{t, tr};
 use crate::panels::editor::{create_sql_viewer, set_editor_sql};
 use crate::state::{AppState, TabId};
+use crate::ui_icons::named_icon;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -811,6 +813,7 @@ impl StructureView {
                 .child(
                     Button::new("column-add")
                         .primary()
+                        .icon(IconName::Plus)
                         .label(t("添加列"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.edit_request = Some(None);
@@ -819,6 +822,7 @@ impl StructureView {
                 )
                 .child(
                     Button::new("column-edit")
+                        .icon(named_icon(gpui_kit::assets::IconName::Pencil))
                         .label(t("编辑选中列"))
                         .disabled(!has_selection)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -829,6 +833,7 @@ impl StructureView {
                 )
                 .child(
                     Button::new("column-remove")
+                        .icon(named_icon(gpui_kit::assets::IconName::Trash))
                         .label(t("删除选中列"))
                         .disabled(!has_selection)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -989,11 +994,13 @@ impl StructureView {
             div().h_flex().gap_2().child(
                 Button::new("column-save")
                     .primary()
+                    .icon(named_icon(gpui_kit::assets::IconName::Save))
                     .label(t("保存"))
                     .on_click(cx.listener(|this, _, _, cx| this.save_edit(cx))),
             )
             .child(
                 Button::new("column-cancel")
+                    .icon(IconName::Close)
                     .label(t("取消"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.editing = false;
@@ -1054,6 +1061,7 @@ impl StructureView {
                 div().h_flex().gap_2().px_2().py_1().child(
                     Button::new("index-add")
                         .primary()
+                        .icon(IconName::Plus)
                         .label(t("新建索引"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.show_index_form {
@@ -1314,6 +1322,7 @@ impl StructureView {
             body = body.child(
                 div().h_flex().gap_2().child(
                     Button::new(("fk-new", self.tab))
+                        .icon(IconName::Plus)
                         .label(t("添加外键"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_fk_form = true;
@@ -1513,6 +1522,7 @@ impl StructureView {
                     )
                     .child(
                         Button::new("structure-preview")
+                            .icon(named_icon(gpui_kit::assets::IconName::Code))
                             .label(t("SQL"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_preview = !this.show_preview;
@@ -1522,6 +1532,7 @@ impl StructureView {
                     .child(
                         Button::new("structure-apply")
                             .primary()
+                            .icon(IconName::Check)
                             .label(t("应用"))
                             .disabled(read_only || unsupported)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1534,6 +1545,7 @@ impl StructureView {
                     )
                     .child(
                         Button::new("structure-discard")
+                            .icon(IconName::Undo)
                             .label(t("放弃"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let tab = this.tab;

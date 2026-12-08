@@ -9,6 +9,7 @@ use gpui_kit::component::Selectable;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::dialog::{DialogButtonProps, DialogFooter};
+use gpui_kit::component::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::theme::ActiveTheme;
@@ -23,6 +24,7 @@ use thinsql_core::ssh_tunnel;
 
 use crate::i18n::{t, tr};
 use crate::state::AppState;
+use crate::ui_icons::{driver_brand_icon, named_icon};
 
 /// 端口必须是 1-65535。非法输入要明确拒绝，不能静默回退到 3306。
 fn parse_port(value: &str) -> Result<u16, String> {
@@ -220,6 +222,7 @@ impl Render for KindPicker {
                         Button::new(format!("kind-{}", kind.display_name()))
                             .ghost()
                             .selected(self.kind == kind)
+                            .icon(driver_brand_icon(kind))
                             .label(kind.display_name())
                             .text_color(theme.foreground)
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -481,6 +484,7 @@ pub fn open_connection_dialog(
             let base_cfg = base_cfg.clone();
             let test_state = test_state.clone();
             Button::new("test-connection")
+                .icon(named_icon(gpui_kit::assets::IconName::Plug))
                 .label(t("测试连接"))
                 .disabled(test_state.read(app).running)
                 .on_click(move |_, window, app| {
@@ -584,12 +588,14 @@ pub fn open_connection_dialog(
                     .child(div().flex_1())
                     .child(
                         Button::new("cancel-connection")
+                            .icon(IconName::Close)
                             .label(t("取消"))
                             .on_click(|_, window, app| window.close_dialog(app)),
                     )
                     .child(
                         Button::new("save-connection")
                             .primary()
+                            .icon(named_icon(gpui_kit::assets::IconName::Save))
                             .label(t("保存"))
                             .on_click({
                                 let save = save.clone();
