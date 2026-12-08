@@ -219,7 +219,7 @@ fn oracle_end_to_end() {
 
     let indexes = provider.list_indexes(&table).expect("list_indexes");
     assert!(
-        indexes.iter().any(|i| i.unique),
+        indexes.iter().any(|i| i.is_unique()),
         "应识别唯一/主键索引: {indexes:?}"
     );
 

@@ -174,7 +174,7 @@ fn postgres_end_to_end() {
 
     let indexes = provider.list_indexes(&table).expect("list_indexes");
     assert!(
-        indexes.iter().any(|i| i.name.ends_with("pkey") && i.unique),
+        indexes.iter().any(|i| i.name.ends_with("pkey") && i.is_unique()),
         "应识别主键索引: {indexes:?}"
     );
 
