@@ -27,7 +27,8 @@ pub fn create_editor<T>(
     cx.new(|cx| {
         let mut editor = EditorState::new(window, cx)
             .language("sql")
-            .default_value(sql);
+            .default_value(sql)
+            .searchable(true);
         editor.lsp_mut().completion_provider = Some(provider);
         editor
     })

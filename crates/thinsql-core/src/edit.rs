@@ -192,6 +192,33 @@ mod tests {
     }
 
     #[test]
+    fn null_and_default_render_as_bare_keywords() {
+        let update = build_sql(
+            DriverKind::MySql,
+            &table(),
+            &change(vec![("id", Value::Int(1))], "name", Value::Default),
+        );
+        assert!(update.contains("SET `name` = DEFAULT"), "实际: {update}");
+
+        let insert = build_sql(
+            DriverKind::Postgres,
+            &table(),
+            &RowChange::Insert {
+                draft_id: 1,
+                values: vec![
+                    ("id".into(), Value::Int(9)),
+                    ("name".into(), Value::Default),
+                    ("note".into(), Value::Null),
+                ],
+            },
+        );
+        assert!(
+            insert.contains("VALUES (9, DEFAULT, NULL)"),
+            "实际: {insert}"
+        );
+    }
+
+    #[test]
     fn mysql_update_quotes_and_limits() {
         let sql = build_sql(
             DriverKind::MySql,

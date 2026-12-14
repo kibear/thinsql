@@ -76,6 +76,78 @@ fn csv_field(text: &str) -> String {
     }
 }
 
+/// Markdown 表格：第一行为表头，第二行为分隔行。
+/// 单元格里的 `|` 转义成 `\|`，换行压成 `<br>`，避免破坏表格结构。
+/// NULL 导出为空串（与 CSV 一致，Markdown 没有 null 概念）。
+pub fn to_markdown(columns: &[ResultColumn], rows: &[Vec<Value>]) -> String {
+    let mut out = String::new();
+    out.push_str("| ");
+    out.push_str(
+        &columns
+            .iter()
+            .map(|c| md_field(&c.name))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    out.push_str(" |\n| ");
+    out.push_str(&columns.iter().map(|_| "---").collect::<Vec<_>>().join(" | "));
+    out.push_str(" |\n");
+    for row in rows {
+        out.push_str("| ");
+        out.push_str(
+            &row.iter()
+                .map(|v| match v {
+                    Value::Null => String::new(),
+                    other => md_field(&other.display()),
+                })
+                .collect::<Vec<_>>()
+                .join(" | "),
+        );
+        out.push_str(" |\n");
+    }
+    out
+}
+
+fn md_field(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('\r', "")
+        .replace('\n', "<br>")
+}
+
+/// TSV：NULL 导出为空串；字段里的制表符/换行/反斜杠转义成 `\t` / `\n` / `\\`。
+pub fn to_tsv(columns: &[ResultColumn], rows: &[Vec<Value>]) -> String {
+    let mut out = String::new();
+    out.push_str(
+        &columns
+            .iter()
+            .map(|c| tsv_field(&c.name))
+            .collect::<Vec<_>>()
+            .join("\t"),
+    );
+    out.push('\n');
+    for row in rows {
+        let line = row
+            .iter()
+            .map(|v| match v {
+                Value::Null => String::new(),
+                other => tsv_field(&other.display()),
+            })
+            .collect::<Vec<_>>()
+            .join("\t");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn tsv_field(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
 /// 解析简单 CSV（首行表头）。支持引号字段与字段内换行。
 pub fn parse_csv(text: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     let rows = parse_csv_rows(text)?;
@@ -360,6 +432,34 @@ mod tests {
         assert_eq!(lines[1], "1,alpha,", "NULL 应导出为空字段");
         assert_eq!(lines[2], "2,\"含,逗号\"\"引号\",\"多行");
         assert!(csv.contains("\n文本\""), "换行字段必须被引号包裹");
+    }
+
+    #[test]
+    fn markdown_escapes_pipes_and_keeps_table_shape() {
+        let rows = vec![
+            vec![Value::Int(1), Value::Text("alpha".into()), Value::Null],
+            vec![
+                Value::Int(2),
+                Value::Text("a|b\\c".into()),
+                Value::Text("多行\n文本".into()),
+            ],
+        ];
+        let md = to_markdown(&columns(), &rows);
+        let lines: Vec<&str> = md.lines().collect();
+        assert_eq!(lines[0], "| id | name | note |");
+        assert_eq!(lines[1], "| --- | --- | --- |");
+        assert_eq!(lines[2], "| 1 | alpha |  |");
+        assert!(lines[3].contains("a\\|b\\\\c"), "竖线与反斜杠必须转义");
+        assert!(lines[3].contains("<br>"), "换行压成 <br>，保持一行一格");
+    }
+
+    #[test]
+    fn tsv_escapes_special_chars() {
+        let tsv = to_tsv(&columns(), &rows());
+        let lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(lines[0], "id\tname\tnote");
+        assert_eq!(lines[1], "1\talpha\t");
+        assert!(lines[2].contains("多行\\n文本"), "换行转义成字面量 \\n");
     }
 
     #[test]

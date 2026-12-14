@@ -57,6 +57,11 @@ pub enum Command {
         request_id: RequestId,
         table: TableRef,
     },
+    /// 只取外键：数据标签右键「跳转到关联表」用，不加载列/索引/DDL。
+    LoadForeignKeys {
+        request_id: RequestId,
+        table: TableRef,
+    },
     Apply {
         request_id: RequestId,
         table: TableRef,
@@ -105,6 +110,10 @@ pub enum Event {
     Columns {
         request_id: RequestId,
         columns: Vec<ColumnMeta>,
+    },
+    ForeignKeys {
+        request_id: RequestId,
+        foreign_keys: Vec<ForeignKeyMeta>,
     },
     Applied {
         request_id: RequestId,
@@ -324,6 +333,18 @@ fn run(
                     error: err,
                 }),
             },
+            Command::LoadForeignKeys { request_id, table } => {
+                match provider.list_foreign_keys(&table) {
+                    Ok(foreign_keys) => send(Event::ForeignKeys {
+                        request_id,
+                        foreign_keys,
+                    }),
+                    Err(err) => send(Event::Failed {
+                        request_id: Some(request_id),
+                        error: err,
+                    }),
+                }
+            }
             Command::Apply {
                 request_id,
                 table,

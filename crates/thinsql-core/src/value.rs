@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Null,
+    /// 显式 DEFAULT：仅用于编辑提交，让 UPDATE/INSERT 交给数据库填默认值。
+    Default,
     Bool(bool),
     Int(i64),
     UInt(u64),
@@ -31,6 +33,7 @@ impl Value {
     pub fn display(&self) -> String {
         match self {
             Self::Null => "NULL".to_string(),
+            Self::Default => "DEFAULT".to_string(),
             Self::Bool(v) => v.to_string(),
             Self::Int(v) => v.to_string(),
             Self::UInt(v) => v.to_string(),
@@ -92,6 +95,7 @@ pub enum EscapeStyle {
 pub fn sql_literal(value: &Value, style: EscapeStyle) -> String {
     match value {
         Value::Null => "NULL".to_string(),
+        Value::Default => "DEFAULT".to_string(),
         Value::Bool(v) => {
             if *v {
                 "TRUE".into()
@@ -152,6 +156,13 @@ fn quote_str(s: &str, style: EscapeStyle) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_is_bare_literal_in_both_dialects() {
+        assert_eq!(sql_literal(&Value::Default, EscapeStyle::Standard), "DEFAULT");
+        assert_eq!(sql_literal(&Value::Default, EscapeStyle::Backslash), "DEFAULT");
+        assert_eq!(Value::Default.display(), "DEFAULT");
+    }
 
     #[test]
     fn null_and_numbers_are_bare_literals() {

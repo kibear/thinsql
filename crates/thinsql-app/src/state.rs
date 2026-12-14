@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use thinsql_core::Value;
+use thinsql_core::value::sql_literal;
 use thinsql_core::config::{AppConfig, secret};
 use thinsql_core::edit::{build_sqls, build_structure_sql};
 use thinsql_core::export;
@@ -156,6 +157,8 @@ pub enum ExportFormat {
     Json,
     Insert,
     Xlsx,
+    Markdown,
+    Tsv,
 }
 
 impl ExportFormat {
@@ -165,6 +168,8 @@ impl ExportFormat {
             Self::Json => "json",
             Self::Insert => "sql",
             Self::Xlsx => "xlsx",
+            Self::Markdown => "md",
+            Self::Tsv => "tsv",
         }
     }
 }
@@ -309,6 +314,10 @@ pub struct QueryTab {
     pub structure_specs: Vec<ColumnSpec>,
     pub structure_indexes: Vec<IndexMeta>,
     pub structure_fks: Vec<ForeignKeyMeta>,
+    /// 数据标签的外键缓存，供「跳转到关联表」使用；与结构编辑缓存分离。
+    pub data_fks: Vec<ForeignKeyMeta>,
+    /// 外键是否已取过（空列表也可能是有效结果），避免每次右键都重复请求。
+    pub data_fks_loaded: bool,
     pub structure_ddl: String,
     pub structure_changes: StructureChange,
     pub structure_rev: u64,
@@ -353,6 +362,8 @@ impl QueryTab {
             structure_specs: Vec::new(),
             structure_indexes: Vec::new(),
             structure_fks: Vec::new(),
+            data_fks: Vec::new(),
+            data_fks_loaded: false,
             structure_ddl: String::new(),
             structure_changes: StructureChange::default(),
             structure_rev: 0,
@@ -513,6 +524,7 @@ pub struct AppState {
     /// 断开后回包永远不会来，残留的映射只能在这里移除。
     apply_requests: HashMap<RequestId, (String, TabId)>,
     column_requests: HashMap<RequestId, (String, TabId)>,
+    fk_requests: HashMap<RequestId, (String, TabId)>,
     structure_loads: HashMap<RequestId, (String, TabId)>,
     structure_applies: HashMap<RequestId, (String, TabId)>,
     next_request_id: RequestId,
@@ -651,6 +663,7 @@ impl AppState {
             pending_objects: HashSet::new(),
             apply_requests: HashMap::new(),
             column_requests: HashMap::new(),
+            fk_requests: HashMap::new(),
             structure_loads: HashMap::new(),
             structure_applies: HashMap::new(),
             next_request_id: 1,
@@ -937,10 +950,12 @@ impl AppState {
                                 statement: None,
                             },
                         );
+                        self.load_data_foreign_keys(id);
                         return id;
                     }
                 }
             }
+            self.load_data_foreign_keys(id);
             return id;
         }
 
@@ -975,6 +990,7 @@ impl AppState {
 
         if connected {
             self.send_query(id, req);
+            self.load_data_foreign_keys(id);
         } else {
             self.connect(conn_id);
             if let Some(tab) = self.tab_mut(id) {
@@ -1103,6 +1119,97 @@ impl AppState {
             _ if analyze => format!("EXPLAIN ANALYZE\n{body}"),
             _ => format!("EXPLAIN\n{body}"),
         }
+    }
+
+    /// 当前单元格所属外键能跳到哪些目标表。
+    /// 返回 (菜单文案, 目标表, WHERE 片段)；菜单项由面板构造，状态层不碰 UI。
+    pub fn foreign_key_jumps(
+        &self,
+        tab_id: TabId,
+        row: usize,
+        col: usize,
+    ) -> Vec<(String, TableRef, String)> {
+        let Some(tab) = self.tab(tab_id) else { return Vec::new() };
+        let (Some(result), Some(current_table)) = (tab.result.as_ref(), tab.table.clone()) else {
+            return Vec::new();
+        };
+        let Some(column) = result.columns.get(col) else { return Vec::new() };
+        let Some(row_values) = result.rows.get(row) else { return Vec::new() };
+        let Some(kind) = self.tab_driver_kind(tab_id) else { return Vec::new() };
+        let quote = kind.identifier_quote();
+        let escape = match kind {
+            DriverKind::MySql => thinsql_core::EscapeStyle::Backslash,
+            _ => thinsql_core::EscapeStyle::Standard,
+        };
+        let quote_ident = |name: &str| {
+            format!(
+                "{quote}{}{quote}",
+                name.replace(quote, &format!("{quote}{quote}"))
+            )
+        };
+
+        let mut jumps = Vec::new();
+        for fk in tab.data_fks.iter().filter(|fk| fk.columns.contains(&column.name)) {
+            let mut predicates = Vec::new();
+            for (local, remote) in fk.columns.iter().zip(fk.ref_columns.iter()) {
+                let Some(ix) = result.columns.iter().position(|c| &c.name == local) else {
+                    // 复合外键缺列：整条跳过，避免拼出不完整的过滤条件
+                    predicates.clear();
+                    break;
+                };
+                let value = row_values.get(ix).unwrap_or(&Value::Null);
+                if value.is_null() {
+                    predicates.push(format!("{} IS NULL", quote_ident(remote)));
+                } else {
+                    predicates.push(format!(
+                        "{} = {}",
+                        quote_ident(remote),
+                        sql_literal(value, escape)
+                    ));
+                }
+            }
+            if predicates.is_empty() {
+                continue;
+            }
+            let target = TableRef {
+                schema: current_table.schema.clone().or_else(|| tab.schema.clone()),
+                name: fk.ref_table.clone(),
+            };
+            jumps.push((
+                tr("跳转到 {table}", &[("table", &fk.ref_table)]),
+                target,
+                predicates.join(" AND "),
+            ));
+        }
+        jumps
+    }
+
+    /// 只为数据标签取外键。独立于结构编辑缓存，避免覆盖未提交的结构改动。
+    pub fn load_data_foreign_keys(&mut self, tab_id: TabId) {
+        let Some(tab) = self.tab(tab_id) else { return };
+        let Some((conn_id, table)) = tab.conn_id.clone().zip(tab.table.clone()) else {
+            return;
+        };
+        // 已经取过（包括确认无外键）就不再重复请求
+        if tab.data_fks_loaded {
+            return;
+        }
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let Some(session) = self
+            .entry(&conn_id)
+            .and_then(|entry| entry.session.as_ref())
+        else {
+            return;
+        };
+        if let Err(err) = session.send(Command::LoadForeignKeys {
+            request_id,
+            table,
+        }) {
+            tracing::warn!(error = %err.log_summary(), "读取外键失败");
+            return;
+        }
+        self.fk_requests.insert(request_id, (conn_id, tab_id));
     }
 
     /// 一条命令加载列/索引/外键/DDL，避免 UI 自己拼装四份异步结果。
@@ -1593,6 +1700,7 @@ impl AppState {
         }
         self.apply_requests.retain(|_, (_, tab)| *tab != id);
         self.column_requests.retain(|_, (_, tab)| *tab != id);
+        self.fk_requests.retain(|_, (_, tab)| *tab != id);
         self.structure_loads.retain(|_, (_, tab)| *tab != id);
         self.structure_applies.retain(|_, (_, tab)| *tab != id);
         if self.active_tab == Some(id) {
@@ -1749,6 +1857,7 @@ impl AppState {
             }
         }
         self.column_requests.retain(|_, (conn_id, _)| conn_id != id);
+        self.fk_requests.retain(|_, (conn_id, _)| conn_id != id);
         self.apply_requests.retain(|_, (conn_id, _)| conn_id != id);
         self.structure_loads.retain(|_, (conn_id, _)| conn_id != id);
         self.structure_applies.retain(|_, (conn_id, _)| conn_id != id);
@@ -2897,6 +3006,8 @@ impl AppState {
                                 export::to_insert(&table, &columns, &rows, escape, &[])
                             }
                             ExportFormat::Xlsx => unreachable!(),
+                            ExportFormat::Markdown => export::to_markdown(&columns, &rows),
+                            ExportFormat::Tsv => export::to_tsv(&columns, &rows),
                         };
                         if text.trim().is_empty() {
                             return Err(t("结果为空，没有可导出的内容").to_string());
@@ -3479,6 +3590,13 @@ impl AppState {
                         );
                         return;
                     }
+                    if let Some((_, tab_id)) = self.fk_requests.remove(&id) {
+                        self.set_tab_status(
+                            tab_id,
+                            tr("读取外键失败：{message}", &[("message", &error.message)]),
+                        );
+                        return;
+                    }
                     if let Some((_, tab_id)) = self.apply_requests.remove(&id) {
                         self.set_tab_status(
                             tab_id,
@@ -3537,6 +3655,17 @@ impl AppState {
                     }
                 }
             }
+            Event::ForeignKeys {
+                request_id,
+                foreign_keys,
+            } => {
+                if let Some((_, tab_id)) = self.fk_requests.remove(&request_id)
+                    && let Some(tab) = self.tab_mut(tab_id)
+                {
+                    tab.data_fks = foreign_keys;
+                    tab.data_fks_loaded = true;
+                }
+            }
         }
     }
 }
@@ -3593,6 +3722,7 @@ mod tests {
             pending_objects: HashSet::new(),
             apply_requests: HashMap::new(),
             column_requests: HashMap::new(),
+            fk_requests: HashMap::new(),
             structure_loads: HashMap::new(),
             structure_applies: HashMap::new(),
             next_request_id: 1,
@@ -4387,6 +4517,77 @@ mod tests {
         let sqls = state.pending_sql(1);
         assert_eq!(sqls.len(), 1);
         assert!(sqls[0].starts_with("DELETE FROM"), "实际: {}", sqls[0]);
+    }
+
+    #[test]
+    fn foreign_key_jumps_build_filter_from_current_row() {
+        let mut state = test_state(vec![conn("c1")]);
+        let mut tab = QueryTab::new(1, "订单".into(), Some("c1".into()), Some("db".into()));
+        tab.table = Some(TableRef::new(Some("db".into()), "orders"));
+        tab.result = Some(Arc::new(QueryResult {
+            columns: vec![
+                thinsql_core::model::ResultColumn {
+                    name: "id".into(),
+                    type_name: "int".into(),
+                },
+                thinsql_core::model::ResultColumn {
+                    name: "user_id".into(),
+                    type_name: "int".into(),
+                },
+                thinsql_core::model::ResultColumn {
+                    name: "note".into(),
+                    type_name: "varchar".into(),
+                },
+            ],
+            rows: vec![vec![Value::Int(1), Value::Int(42), Value::Null]],
+            elapsed: Duration::ZERO,
+            affected_rows: None,
+            has_more: false,
+        }));
+        tab.data_fks = vec![ForeignKeyMeta {
+            name: "fk_user".into(),
+            columns: vec!["user_id".into()],
+            ref_table: "users".into(),
+            ref_columns: vec!["id".into()],
+        }];
+        state.tabs.push(tab);
+
+        let jumps = state.foreign_key_jumps(1, 0, 1);
+        assert_eq!(jumps.len(), 1, "点击外键列应给出一个跳转目标");
+        assert_eq!(jumps[0].1, TableRef::new(Some("db".into()), "users"));
+        assert_eq!(jumps[0].2, "`id` = 42", "过滤条件用目标列名与当前行值");
+        assert!(
+            state.foreign_key_jumps(1, 0, 2).is_empty(),
+            "非外键列不应出现跳转菜单"
+        );
+    }
+
+    #[test]
+    fn foreign_key_jumps_use_is_null_for_null_values() {
+        let mut state = test_state(vec![conn("c1")]);
+        let mut tab = QueryTab::new(1, "订单".into(), Some("c1".into()), Some("db".into()));
+        tab.table = Some(TableRef::new(Some("db".into()), "orders"));
+        tab.result = Some(Arc::new(QueryResult {
+            columns: vec![thinsql_core::model::ResultColumn {
+                name: "user_id".into(),
+                type_name: "int".into(),
+            }],
+            rows: vec![vec![Value::Null]],
+            elapsed: Duration::ZERO,
+            affected_rows: None,
+            has_more: false,
+        }));
+        tab.data_fks = vec![ForeignKeyMeta {
+            name: "fk_user".into(),
+            columns: vec!["user_id".into()],
+            ref_table: "users".into(),
+            ref_columns: vec!["id".into()],
+        }];
+        state.tabs.push(tab);
+
+        let jumps = state.foreign_key_jumps(1, 0, 0);
+        assert_eq!(jumps.len(), 1);
+        assert_eq!(jumps[0].2, "`id` IS NULL", "NULL 值不能用等号比较");
     }
 
     #[test]

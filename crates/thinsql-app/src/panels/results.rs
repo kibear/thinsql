@@ -17,6 +17,7 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMe
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use thinsql_core::Value;
@@ -638,9 +639,11 @@ impl ResultsView {
             for (label, format) in [
                 ("导出 CSV", ExportFormat::Csv),
                 ("导出 JSON", ExportFormat::Json),
-                ("导出 SQL", ExportFormat::Insert),
-                ("导出 Excel", ExportFormat::Xlsx),
-            ] {
+            ("导出 SQL", ExportFormat::Insert),
+            ("导出 Excel", ExportFormat::Xlsx),
+            ("导出 Markdown", ExportFormat::Markdown),
+            ("导出 TSV", ExportFormat::Tsv),
+        ] {
                 let label = t(label);
                 let state = state.clone();
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, app| {
@@ -724,20 +727,167 @@ fn open_cell_edit_dialog(
     });
 }
 
+/// 整行查看：只读展示所有列，JSON / 二进制按各自习惯展开成可读文本。
+fn open_row_view_dialog(
+    state: Entity<AppState>,
+    tab: TabId,
+    row: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let cells: Vec<(String, String)> = {
+        let app = state.read(cx);
+        let Some(tab_state) = app.tab(tab) else { return };
+        let Some(result) = tab_state.result.as_ref() else { return };
+        let base = result.rows.len();
+        let (key, inserts) = if row >= base {
+            (Vec::new(), pending_inserts(&tab_state.pending_changes))
+        } else {
+            (
+                result
+                    .rows
+                    .get(row)
+                    .and_then(|r| locate_key(&tab_state.current_pk, &result.columns, r).ok())
+                    .unwrap_or_default(),
+                Vec::new(),
+            )
+        };
+        let draft = if row >= base {
+            inserts.get(row - base)
+        } else {
+            None
+        };
+        result
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(col, column)| {
+                let value = if let Some(RowChange::Insert { values, .. }) = draft {
+                    values
+                        .iter()
+                        .find(|(name, _)| name == &column.name)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::Null)
+                } else {
+                    let original = result
+                        .rows
+                        .get(row)
+                        .and_then(|r| r.get(col))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    pending_cell_value(&tab_state.pending_changes, &key, &column.name)
+                        .unwrap_or(original)
+                };
+                (column.name.clone(), value.display())
+            })
+            .collect()
+    };
+
+    window.open_dialog(cx, move |dialog, _, dialog_cx| {
+        let muted = dialog_cx.theme().muted_foreground;
+        let mut body = div().v_flex().gap_2().w(px(560.)).max_h(px(460.)).overflow_y_scrollbar();
+        for (name, value) in cells.clone() {
+            body = body.child(
+                div()
+                    .v_flex()
+                    .gap_0()
+                    .child(div().text_sm().text_color(muted).child(name))
+                    .child(div().whitespace_normal().child(value)),
+            );
+        }
+        dialog
+            .title(t("查看整行"))
+            .child(body)
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(t("关闭"))
+                    .ok_variant(ButtonVariant::Primary)
+                    .cancel_text(t("取消")),
+            )
+            .on_ok(move |_, _, _| true)
+    });
+}
+
 fn fill_cell_menu(
     menu: PopupMenu,
-    _window: &mut Window,
-    _cx: &mut App,
+    window: &mut Window,
+    cx: &mut App,
     state: Entity<AppState>,
     tab: TabId,
     row: usize,
     col: usize,
 ) -> PopupMenu {
-    menu.item(PopupMenuItem::separator()).item(
+    // 数据标签在打开时已异步取外键；右键时补齐兜底（例如刚连上就右键）。
+    state.update(cx, |state, _| state.load_data_foreign_keys(tab));
+
+    let jumps = state.read(cx).foreign_key_jumps(tab, row, col);
+    let mut menu = menu.item(PopupMenuItem::separator());
+
+    if !jumps.is_empty() {
+        let state = state.clone();
+        let sub = PopupMenu::build(window, cx, move |menu, _, _| {
+            let mut menu = menu;
+            for (label, target, filter) in jumps {
+                let state = state.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, app| {
+                    state.update(app, |state, cx| {
+                        let Some(conn_id) = state.tab(tab).and_then(|t| t.conn_id.clone()) else {
+                            state.status = t("请先连接一个数据库").into();
+                            cx.notify();
+                            return;
+                        };
+                        let target_tab = state.open_table_tab(&conn_id, target.clone());
+                        state.apply_table_filter(target_tab, filter.clone());
+                        cx.notify();
+                    });
+                }));
+            }
+            menu
+        });
+        menu = menu.item(PopupMenuItem::submenu(t("跳转到关联表"), sub));
+    }
+
+    let s = state.clone();
+    let mut menu = menu.item(PopupMenuItem::new(t("查看整行…")).on_click(move |_, window, app| {
+        open_row_view_dialog(s.clone(), tab, row, window, app);
+    }));
+    let s = state.clone();
+    menu = menu.item(PopupMenuItem::new(t("设为 NULL")).on_click(move |_, _, app| {
+        stage_cell_literal(s.clone(), tab, row, col, Value::Null, app);
+    }));
+    let s = state.clone();
+    menu = menu.item(PopupMenuItem::new(t("使用默认值")).on_click(move |_, _, app| {
+        stage_cell_literal(s.clone(), tab, row, col, Value::Default, app);
+    }));
+    let s = state.clone();
+    menu.item(
         PopupMenuItem::new(t("在对话框中编辑…")).on_click(move |_, window, app| {
-            open_cell_edit_dialog(state.clone(), tab, row, col, window, app);
+            open_cell_edit_dialog(s.clone(), tab, row, col, window, app);
         }),
     )
+}
+
+/// 右键直接把单元格设为 NULL / DEFAULT，跳过输入框（两者都不是可输入的文本）。
+fn stage_cell_literal(
+    state: Entity<AppState>,
+    tab: TabId,
+    row: usize,
+    col: usize,
+    value: Value,
+    cx: &mut App,
+) {
+    let target = state.update(cx, |state, cx| {
+        let result = state.start_edit(tab, row, col);
+        cx.notify();
+        result
+    });
+    match target {
+        Ok(target) => state.update(cx, |state, cx| {
+            state.stage_change(tab, &target, value);
+            cx.notify();
+        }),
+        Err(message) => state.update(cx, |state, _| state.set_tab_status(tab, message)),
+    }
 }
 
 /// 选中行的右键菜单：复制 / 导出为二级菜单，删除为单项。
@@ -794,6 +944,8 @@ fn fill_selection_menu(
                 ("导出 SQL", ExportFormat::Insert),
                 ("导出 CSV", ExportFormat::Csv),
                 ("导出 Excel", ExportFormat::Xlsx),
+                ("导出 Markdown", ExportFormat::Markdown),
+                ("导出 TSV", ExportFormat::Tsv),
             ] {
                 let state = state.clone();
                 let indices = indices.clone();
