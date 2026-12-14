@@ -265,6 +265,18 @@ fn run_query(
     Ok(result)
 }
 
+/// 构造 SSL 选项。`verify=false` 时接受自签证书，仅用于 Prefer 的兼容回退。
+/// Required 永远完整校验、不降级，无论 verify 参数。
+fn ssl_opts_for_mode(ssl: SslMode, verify: bool) -> Option<mysql::SslOpts> {
+    match ssl {
+        SslMode::Disabled => None,
+        SslMode::Prefer => Some(
+            mysql::SslOpts::default().with_danger_accept_invalid_certs(!verify),
+        ),
+        SslMode::Required => Some(mysql::SslOpts::default()),
+    }
+}
+
 impl DatabaseProvider for MySqlProvider {
     fn connect(&mut self, cfg: &ConnectionConfig, password: Option<&str>) -> Result<(), Error> {
         // Prefer/Required 走 rustls；与 oracledb 并存时必须先选定 CryptoProvider。
@@ -282,21 +294,57 @@ impl DatabaseProvider for MySqlProvider {
             builder = builder.pass(Some(pw));
         }
 
-        // Prefer 模式下接受自签证书：内网数据库绝大多数用的是自签 CA，
-        // 强制校验会让用户连不上。Required 才做完整校验。
-        match cfg.ssl {
-            SslMode::Disabled => {}
+        // Prefer：先尝试完整校验 TLS；自签/不受信任 CA 时回退为 TLS 但不校验（保持加密并告警）；
+        // 仅当服务端根本不支持 TLS 才降级明文。Required 始终完整校验、不回退。
+        let conn = match cfg.ssl {
+            SslMode::Disabled => {
+                Conn::new(Opts::from(builder.ssl_opts(None::<mysql::SslOpts>)))
+                    .map_err(map_mysql_error)?
+            }
+            SslMode::Required => Conn::new(Opts::from(
+                builder.ssl_opts(ssl_opts_for_mode(cfg.ssl, true)),
+            ))
+            .map_err(map_mysql_error)?,
             SslMode::Prefer => {
-                builder = builder.ssl_opts(Some(
-                    mysql::SslOpts::default().with_danger_accept_invalid_certs(true),
-                ));
+                match Conn::new(Opts::from(
+                    builder.clone().ssl_opts(ssl_opts_for_mode(cfg.ssl, true)),
+                )) {
+                    Ok(conn) => conn,
+                    Err(_) => match Conn::new(Opts::from(
+                        builder
+                            .clone()
+                            .ssl_opts(ssl_opts_for_mode(cfg.ssl, false)),
+                    )) {
+                        Ok(conn) => {
+                            tracing::warn!(
+                                host = %cfg.host,
+                                port = cfg.port,
+                                "MySQL 证书未通过校验，Prefer 已用不校验证书的 TLS 连接；生产环境请配置受信任 CA 或改用 Required"
+                            );
+                            conn
+                        }
+                        Err(err) => {
+                            // 两次 TLS 均失败：仅当服务端不支持 TLS 才降级明文，
+                            // 其余（密码错误/网络不通等）如实返回，避免吞掉真实错误。
+                            if matches!(
+                                err,
+                                mysql::Error::DriverError(mysql::DriverError::TlsNotSupported)
+                            ) {
+                                tracing::warn!(
+                                    host = %cfg.host,
+                                    port = cfg.port,
+                                    "MySQL 服务端不支持 TLS，Prefer 已降级为明文；请启用 SSH 隧道"
+                                );
+                                Conn::new(Opts::from(builder.ssl_opts(None::<mysql::SslOpts>)))
+                                    .map_err(map_mysql_error)?
+                            } else {
+                                return Err(map_mysql_error(err));
+                            }
+                        }
+                    },
+                }
             }
-            SslMode::Required => {
-                builder = builder.ssl_opts(Some(mysql::SslOpts::default()));
-            }
-        }
-
-        let conn = Conn::new(Opts::from(builder)).map_err(map_mysql_error)?;
+        };
         self.conn = Some(conn);
 
         let version: Option<String> = self
@@ -961,6 +1009,40 @@ pub fn build_mysql_alter(table: &TableRef, change: &StructureChange) -> Vec<Stri
     }
 
     sqls
+}
+
+#[cfg(test)]
+mod ssl_tests {
+    use super::*;
+
+    #[test]
+    fn verify_mode_validates_cert_and_hostname() {
+        for mode in [SslMode::Prefer, SslMode::Required] {
+            let opts = ssl_opts_for_mode(mode, true).expect("TLS 模式必须启用 SSL");
+            assert!(
+                !opts.accept_invalid_certs(),
+                "{mode:?} 的校验模式不得接受非法证书"
+            );
+            assert!(
+                !opts.skip_domain_validation(),
+                "{mode:?} 的校验模式不得跳过域名校验"
+            );
+        }
+        assert!(ssl_opts_for_mode(SslMode::Disabled, true).is_none());
+    }
+
+    #[test]
+    fn only_prefer_fallback_accepts_invalid_certs() {
+        // 兼容回退保留加密但放宽校验，仅限 Prefer；Required 永不接受非法证书。
+        let fallback = ssl_opts_for_mode(SslMode::Prefer, false).unwrap();
+        assert!(fallback.accept_invalid_certs());
+        assert!(!fallback.skip_domain_validation());
+        let required = ssl_opts_for_mode(SslMode::Required, false).unwrap();
+        assert!(
+            !required.accept_invalid_certs(),
+            "Required 即使传入 verify=false 也必须完整校验"
+        );
+    }
 }
 
 #[cfg(test)]

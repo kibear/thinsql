@@ -23,6 +23,35 @@ impl Drop for SshTunnel {
     }
 }
 
+/// 创建 askpass 脚本：临时文件以随机名 + 0600 + O_EXCL 创建（仅 owner 可读，
+/// 杜绝符号链接抢注与密码泄露），写入完成后才补执行位。
+/// 返回 `NamedTempFile`，作用域结束自动删除，覆盖所有早退路径。
+fn create_askpass_file(password: &str) -> Result<tempfile::NamedTempFile, Error> {
+    let mut file = tempfile::Builder::new()
+        .prefix("thinsql-askpass-")
+        .suffix(".sh")
+        .tempfile()
+        .map_err(|err| Error::new(ErrorKind::Internal, format!("创建 askpass 失败: {err}")))?;
+    writeln!(file, "#!/bin/sh\necho '{}'", password.replace('\'', "'\\''"))
+        .map_err(|err| Error::new(ErrorKind::Internal, format!("写入 askpass 失败: {err}")))?;
+    file.flush()
+        .map_err(|err| Error::new(ErrorKind::Internal, format!("刷新 askpass 失败: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = file
+            .as_file()
+            .metadata()
+            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?
+            .permissions();
+        perms.set_mode(0o700);
+        file.as_file()
+            .set_permissions(perms)
+            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?;
+    }
+    Ok(file)
+}
+
 fn pick_local_port() -> Result<u16, Error> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| {
         Error::new(
@@ -83,31 +112,14 @@ pub fn maybe_open(
         cmd.arg("-i").arg(key);
     }
 
-    // 密码：写临时 askpass；无密码且无密钥时让 ssh 自行失败并带回错误信息。
-    let askpass_path = if let Some(pw) = ssh_password.filter(|p| !p.is_empty()) {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("thinsql-askpass-{}.sh", std::process::id()));
-        let mut file = std::fs::File::create(&path).map_err(|err| {
-            Error::new(ErrorKind::Internal, format!("创建 askpass 失败: {err}"))
-        })?;
-        writeln!(file, "#!/bin/sh\necho '{}'", pw.replace('\'', "'\\''")).map_err(|err| {
-            Error::new(ErrorKind::Internal, format!("写入 askpass 失败: {err}"))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = file
-                .metadata()
-                .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?
-                .permissions();
-            perms.set_mode(0o700);
-            std::fs::set_permissions(&path, perms)
-                .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?;
-        }
-        cmd.env("SSH_ASKPASS", &path);
+    // 密码：写临时 askpass（随机名 + 严格权限 + 自动清理）；
+    // 无密码且无密钥时让 ssh 自行失败并带回错误信息。
+    let askpass = if let Some(pw) = ssh_password.filter(|p| !p.is_empty()) {
+        let file = create_askpass_file(pw)?;
+        cmd.env("SSH_ASKPASS", file.path());
         cmd.env("SSH_ASKPASS_REQUIRE", "force");
         cmd.env("DISPLAY", "thinsql:0");
-        Some(path)
+        Some(file)
     } else {
         None
     };
@@ -128,9 +140,6 @@ pub fn maybe_open(
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(path) = askpass_path {
-                let _ = std::fs::remove_file(path);
-            }
             return Err(Error::new(
                 ErrorKind::Timeout,
                 "SSH 隧道建立超时：请检查跳板机地址、端口、密钥或密码",
@@ -146,9 +155,6 @@ pub fn maybe_open(
                     Some(buf)
                 })
                 .unwrap_or_default();
-            if let Some(path) = askpass_path {
-                let _ = std::fs::remove_file(path);
-            }
             return Err(Error::new(
                 ErrorKind::Network,
                 format!(
@@ -167,9 +173,8 @@ pub fn maybe_open(
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    if let Some(path) = askpass_path {
-        let _ = std::fs::remove_file(path);
-    }
+    // 端口可连后释放 askpass；早退路径（spawn 失败/超时/ssh 退出）由 NamedTempFile 的 Drop 兜底清理。
+    drop(askpass);
 
     let mut rewritten = cfg.clone();
     rewritten.host = "127.0.0.1".into();

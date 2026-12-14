@@ -63,12 +63,19 @@ pub fn write_manifest(dir: &Path, manifest: &AgentManifest) -> Result<(), Error>
     })
 }
 
+/// id 必须是单个路径段，且首字符为字母或数字。
+/// 等价于 `^[A-Za-z0-9][A-Za-z0-9._-]*$`，天然排除 "." 与 ".."。
+fn valid_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 fn validate_manifest(manifest: &AgentManifest) -> Result<(), Error> {
-    if manifest.id.trim().is_empty()
-        || manifest.id.contains('/')
-        || manifest.id.contains('\\')
-        || manifest.id.contains("..")
-    {
+    if !valid_id(&manifest.id) {
         return Err(Error::new(ErrorKind::Config, "无效的 Agent id"));
     }
     if manifest.protocol_version != AGENT_PROTOCOL_VERSION {
@@ -91,8 +98,18 @@ fn validate_manifest(manifest: &AgentManifest) -> Result<(), Error> {
     Ok(())
 }
 
-fn install_target(root: &Path, id: &str) -> PathBuf {
-    root.join(id)
+fn install_target(root: &Path, id: &str) -> Result<PathBuf, Error> {
+    if !valid_id(id) {
+        return Err(Error::new(ErrorKind::Config, "无效的 Agent id"));
+    }
+    let dest = root.join(id);
+    // 纵深防御：解析后必须仍是 root 的直接子项，杜绝符号链接等导致的越界删除。
+    if let (Ok(canon_root), Ok(canon_dest)) = (root.canonicalize(), dest.canonicalize())
+        && canon_dest.parent() != Some(canon_root.as_path())
+    {
+        return Err(Error::new(ErrorKind::Config, "Agent 安装路径越界"));
+    }
+    Ok(dest)
 }
 
 /// 从已解压的包目录安装（需含 manifest.json 与可执行文件）。
@@ -106,7 +123,7 @@ pub fn install_from_dir(package_dir: &Path, drivers_root: &Path) -> Result<Agent
         ));
     }
 
-    let dest = install_target(drivers_root, &manifest.id);
+    let dest = install_target(drivers_root, &manifest.id)?;
     if dest.exists() {
         fs::remove_dir_all(&dest).map_err(|err| {
             Error::with_source(
@@ -228,10 +245,7 @@ fn find_package_root(extracted: &Path) -> Result<PathBuf, Error> {
 }
 
 pub fn uninstall(id: &str, drivers_root: &Path) -> Result<(), Error> {
-    if id.trim().is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
-        return Err(Error::new(ErrorKind::Config, "无效的 Agent id"));
-    }
-    let dest = install_target(drivers_root, id);
+    let dest = install_target(drivers_root, id)?;
     if !dest.exists() {
         return Err(Error::new(
             ErrorKind::Config,
@@ -250,7 +264,7 @@ pub fn uninstall(id: &str, drivers_root: &Path) -> Result<(), Error> {
 }
 
 pub fn agent_executable_path(drivers_root: &Path, id: &str) -> Result<(AgentManifest, PathBuf), Error> {
-    let dir = install_target(drivers_root, id);
+    let dir = install_target(drivers_root, id)?;
     let manifest = read_manifest(&dir)?;
     let exe = dir.join(&manifest.executable);
     if !exe.is_file() {
@@ -303,6 +317,27 @@ mod tests {
         uninstall("fake", &root).unwrap();
         assert!(!root.join("fake").exists());
         assert!(!is_pending_restart("fake"));
+    }
+
+    #[test]
+    fn reject_dot_ids_without_touching_drivers_root() {
+        assert!(!valid_id("."));
+        assert!(!valid_id(".."));
+        assert!(!valid_id(""));
+        assert!(!valid_id("a/b"));
+        assert!(valid_id("fake-1.2"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("drivers");
+        fs::create_dir_all(&root).unwrap();
+        let sentinel = root.join("keep-me");
+        fs::write(&sentinel, b"precious").unwrap();
+
+        for bad in [".", ".."] {
+            let err = uninstall(bad, &root).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Config);
+        }
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "precious");
     }
 
     #[test]
