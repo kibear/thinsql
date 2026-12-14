@@ -27,7 +27,7 @@ use crate::actions::{
     self, CancelQuery, ExplainAnalyze, FormatSql, RunAllQueries, RunQuery, SaveQuery,
 };
 use crate::i18n::{t, tr};
-use crate::ui_icons::named_icon;
+use crate::ui_icons::{named_icon, schema_icon};
 use crate::panels::editor::{create_editor, create_sql_viewer, full_sql, set_editor_sql, sql_to_run};
 use crate::panels::results::ResultsView;
 use crate::panels::save_query_dialog::open_save_query_dialog;
@@ -1044,6 +1044,7 @@ impl WorkspacePanel {
         let (
             conn_name,
             schema_label,
+            current_schema,
             schemas,
             has_conn,
             read_only,
@@ -1069,12 +1070,16 @@ impl WorkspacePanel {
                     || !t.pending_changes.is_empty()
             });
             let schemas = conn.map(|c| c.schemas.clone()).unwrap_or_default();
+            let current_schema = tab
+                .and_then(|t| t.schema.clone())
+                .or_else(|| conn.and_then(|c| c.cfg.database.clone()));
             (
                 conn.map(|c| c.cfg.name.clone())
                     .unwrap_or_else(|| t("未选择连接").into()),
-                tab.and_then(|t| t.schema.clone())
-                    .or_else(|| conn.and_then(|c| c.cfg.database.clone()))
+                current_schema
+                    .clone()
                     .unwrap_or_else(|| t("未选择库").into()),
+                current_schema,
                 schemas,
                 conn.is_some(),
                 conn.map(|c| c.cfg.read_only).unwrap_or(false),
@@ -1131,12 +1136,14 @@ impl WorkspacePanel {
             )
             .child(
                 Button::new(("tab-schema", id))
-                    .ghost()
+                    .icon(named_icon(schema_icon()))
                     .label(schema_label)
+                    .tooltip(t("切换数据库"))
                     .disabled(!has_conn || schemas.is_empty())
                     .dropdown_menu({
                         let state = self.state.clone();
                         let schemas = schemas.clone();
+                        let current_schema = current_schema.clone();
                         move |menu, _, _cx| {
                             let mut menu = menu;
                             if schemas.is_empty() {
@@ -1146,15 +1153,19 @@ impl WorkspacePanel {
                             }
                             for schema in schemas.clone() {
                                 let state = state.clone();
-                                menu = menu.item(PopupMenuItem::new(schema.clone()).on_click(
-                                    move |_, _, app| {
-                                        let schema = schema.clone();
-                                        state.update(app, |s, cx| {
-                                            s.set_tab_schema(id, schema);
-                                            cx.notify();
-                                        });
-                                    },
-                                ));
+                                let selected =
+                                    current_schema.as_deref() == Some(schema.as_str());
+                                menu = menu.item(
+                                    PopupMenuItem::new(schema.clone())
+                                        .checked(selected)
+                                        .on_click(move |_, _, app| {
+                                            let schema = schema.clone();
+                                            state.update(app, |s, cx| {
+                                                s.set_tab_schema(id, schema);
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
                             }
                             menu
                         }

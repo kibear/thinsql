@@ -167,6 +167,7 @@ static EN: &[(&str, &str)] = &[
     ("未选择连接", "No connection selected"),
     ("暂无连接", "No connections"),
     ("暂无库列表", "No databases loaded"),
+    ("切换数据库", "Switch database"),
     ("只读", "Read-only"),
     ("执行", "Run"),
     ("执行所有", "Run All"),
