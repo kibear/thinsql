@@ -15,7 +15,9 @@ use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::table::{
+    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
+};
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -163,36 +165,38 @@ impl ResultDelegate {
         row_pending_kind(&tab.pending_changes, &key)
     }
 
-    fn selected_indices(&self) -> Vec<usize> {
-        self.selected_rows.iter().copied().collect()
+    /// 导出/删除用的数据行下标（结果内查找后映射回底层行）。
+    fn selected_indices(&self, cx: &App) -> Vec<usize> {
+        self.selected_rows
+            .iter()
+            .copied()
+            .map(|ix| self.map_visual_row(ix, cx))
+            .collect()
+    }
+
+    fn selected_count(&self) -> usize {
+        self.selected_rows.len()
     }
 
     fn select_only(&mut self, row_ix: usize) {
-        self.selected_rows.clear();
-        self.selected_rows.insert(row_ix);
-        self.selection_anchor = Some(row_ix);
+        apply_row_selection(
+            &mut self.selected_rows,
+            &mut self.selection_anchor,
+            row_ix,
+            false,
+            false,
+        );
     }
 
-    fn apply_row_click(&mut self, row_ix: usize, secondary: bool, shift: bool) {
-        if shift {
-            let anchor = self.selection_anchor.unwrap_or(row_ix);
-            let (lo, hi) = if anchor <= row_ix {
-                (anchor, row_ix)
-            } else {
-                (row_ix, anchor)
-            };
-            self.selected_rows.clear();
-            self.selected_rows.extend(lo..=hi);
-            self.ignore_next_table_select = true;
-        } else if secondary {
-            if !self.selected_rows.remove(&row_ix) {
-                self.selected_rows.insert(row_ix);
-            }
-            self.selection_anchor = Some(row_ix);
-            self.ignore_next_table_select = true;
-        } else {
-            self.select_only(row_ix);
-        }
+    /// 返回是否用了 Ctrl/Cmd 或 Shift（需忽略随后的 Table Select*）。
+    fn apply_row_click(&mut self, row_ix: usize, secondary: bool, shift: bool) -> bool {
+        apply_row_selection(
+            &mut self.selected_rows,
+            &mut self.selection_anchor,
+            row_ix,
+            secondary,
+            shift,
+        )
     }
 
     fn ensure_row_selected(&mut self, row_ix: usize) {
@@ -201,6 +205,62 @@ impl ResultDelegate {
         }
     }
 }
+
+/// 普通点击单选；Ctrl/Cmd 切换；Shift 从锚点到当前行闭区间。
+/// 返回是否用了修饰键（调用方据此忽略紧随的 Table Select*）。
+fn apply_row_selection(
+    selected_rows: &mut BTreeSet<usize>,
+    selection_anchor: &mut Option<usize>,
+    row_ix: usize,
+    secondary: bool,
+    shift: bool,
+) -> bool {
+    if shift {
+        let anchor = selection_anchor.unwrap_or(row_ix);
+        let (lo, hi) = if anchor <= row_ix {
+            (anchor, row_ix)
+        } else {
+            (row_ix, anchor)
+        };
+        selected_rows.clear();
+        selected_rows.extend(lo..=hi);
+        true
+    } else if secondary {
+        if !selected_rows.remove(&row_ix) {
+            selected_rows.insert(row_ix);
+        }
+        *selection_anchor = Some(row_ix);
+        true
+    } else {
+        selected_rows.clear();
+        selected_rows.insert(row_ix);
+        *selection_anchor = Some(row_ix);
+        false
+    }
+}
+
+/// 行/单元格点击：用 ClickEvent 上的修饰键做多选（比 mouse_down / window.modifiers 可靠）。
+/// 始终忽略随后的 Table Select*，避免 kit 单选冲掉；Ctrl/Shift 时 stop，防止父级再点一次。
+fn bind_row_select_click(
+    row: Stateful<Div>,
+    row_ix: usize,
+    cx: &mut Context<TableState<ResultDelegate>>,
+) -> Stateful<Div> {
+    row.on_click(cx.listener(move |table, event: &ClickEvent, _, cx| {
+        let modifiers = event.modifiers();
+        // Linux 上偶发 secondary 未置位，control 再兜一层
+        let secondary = modifiers.secondary(cx) || modifiers.control;
+        let shift = modifiers.shift;
+        table.delegate_mut().apply_row_click(row_ix, secondary, shift);
+        table.delegate_mut().ignore_next_table_select = true;
+        table.refresh(cx);
+        cx.notify();
+        if secondary || shift {
+            cx.stop_propagation();
+        }
+    }))
+}
+
 
 impl TableDelegate for ResultDelegate {
     fn columns_count(&self, _: &App) -> usize {
@@ -234,19 +294,61 @@ impl TableDelegate for ResultDelegate {
             .and_then(|r| r.columns.get(data_ix))
             .map(|c: &ResultColumn| c.name.clone())
             .unwrap_or_default();
-        let order = self
+        let (is_table, order) = self
             .state
             .read(cx)
             .tab(self.tab)
-            .and_then(|tab| tab.data_order.clone());
-        let label = match order {
-            Some((col, true)) if col == name => format!("{name} ↑"),
-            Some((col, false)) if col == name => format!("{name} ↓"),
-            _ => name,
+            .map(|tab| (tab.is_table_tab(), tab.data_order.clone()))
+            .unwrap_or((false, Vec::new()));
+        let sort_ix = order.iter().position(|(col, _)| col == &name);
+        let label = match sort_ix {
+            Some(i) => {
+                let arrow = if order[i].1 { "↑" } else { "↓" };
+                format!("{name} {arrow}{}", i + 1)
+            }
+            None => name.clone(),
         };
-        Column::new(format!("c{data_ix}"), label)
+        let mut col = Column::new(format!("c{data_ix}"), label)
             .width(px(160.))
-            .resizable(true)
+            .resizable(true);
+        if is_table {
+            col = match sort_ix {
+                Some(i) if order[i].1 => col.ascending(),
+                Some(_) => col.descending(),
+                None => col.sortable(),
+            };
+        }
+        col
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        if col_ix == 0 {
+            return;
+        }
+        let Some(name) = self
+            .result()
+            .and_then(|r| r.columns.get(col_ix - 1))
+            .map(|c| c.name.clone())
+        else {
+            return;
+        };
+        let ascending = match sort {
+            ColumnSort::Ascending => Some(true),
+            ColumnSort::Descending => Some(false),
+            ColumnSort::Default => None,
+        };
+        // epoch 变化 → ResultsView::sync → table.refresh，重建多列排序图标
+        // （kit 点列会先清掉其它列的排序态）。
+        self.state.update(cx, |state, cx| {
+            state.apply_column_sort(self.tab, &name, ascending);
+            cx.notify();
+        });
     }
 
     fn render_tr(
@@ -257,20 +359,11 @@ impl TableDelegate for ResultDelegate {
     ) -> Stateful<Div> {
         let selected = self.selected_rows.contains(&row_ix);
         let kind = self.pending_kind_for_row(row_ix, cx);
-        let mut row = div().id(("row", row_ix)).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |table, event: &MouseDownEvent, _, cx| {
-                let modifiers = event.modifiers;
-                let secondary = modifiers.secondary(cx);
-                let shift = modifiers.shift;
-                table.delegate_mut().apply_row_click(row_ix, secondary, shift);
-                table.refresh(cx);
-                cx.notify();
-            }),
-        );
-        // 选中优先用选中底色；待提交状态靠手柄列 glyph（+/~/×）表达，避免二次 .bg 盖掉
+        let mut row = bind_row_select_click(div().id(("row", row_ix)), row_ix, cx);
+        // 选中与悬浮必须同色同源：kit 悬停用 tokens.table_hover 画整行，选中也只画整行。
+        // 勿在单元格上另铺底，否则和「未选中行悬停」观感两套；勿 .hover()（kit 会再设一次 panic）。
         if selected {
-            row = row.bg(cx.theme().primary.opacity(0.18));
+            row = row.bg(cx.theme().tokens.table_hover);
         } else {
             match kind {
                 Some(RowPendingKind::Deleted) => {
@@ -299,7 +392,7 @@ impl TableDelegate for ResultDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         self.ensure_row_selected(row_ix);
-        let indices = self.selected_indices();
+        let indices = self.selected_indices(cx);
         let state = self.state.clone();
         let tab = self.tab;
         cx.notify();
@@ -317,33 +410,34 @@ impl TableDelegate for ResultDelegate {
         let state = self.state.clone();
         let tab = self.tab;
         let cell_id = format!("cell-{row_ix}-{col_ix}");
-        let with_menu = |cell: Div| {
-            cell.id(cell_id.clone())
-                .context_menu(move |menu, window, menu_cx| {
-                    table.update(menu_cx, |table, cx| {
-                        table.delegate_mut().ensure_row_selected(row_ix);
-                        table.refresh(cx);
-                    });
-                    let indices = table.read(menu_cx).delegate().selected_indices();
-                    let menu = fill_selection_menu(
-                        menu,
-                        window,
-                        menu_cx,
-                        state.clone(),
-                        tab,
-                        indices,
-                    );
-                    if col_ix == 0 {
-                        return menu;
-                    }
-                    let data_ix = col_ix - 1;
-                    let mapped = table
-                        .read(menu_cx)
-                        .delegate()
-                        .map_visual_row(row_ix, menu_cx);
-                    fill_cell_menu(menu, window, menu_cx, state.clone(), tab, mapped, data_ix)
-                })
+        let with_menu = |cell: Stateful<Div>| {
+            cell.context_menu(move |menu, window, menu_cx| {
+                table.update(menu_cx, |table, cx| {
+                    table.delegate_mut().ensure_row_selected(row_ix);
+                    table.refresh(cx);
+                });
+                let indices = table.read(menu_cx).delegate().selected_indices(menu_cx);
+                let menu = fill_selection_menu(
+                    menu,
+                    window,
+                    menu_cx,
+                    state.clone(),
+                    tab,
+                    indices,
+                );
+                if col_ix == 0 {
+                    return menu;
+                }
+                let data_ix = col_ix - 1;
+                let mapped = table
+                    .read(menu_cx)
+                    .delegate()
+                    .map_visual_row(row_ix, menu_cx);
+                fill_cell_menu(menu, window, menu_cx, state.clone(), tab, mapped, data_ix)
+            })
         };
+
+        let selected = self.selected_rows.contains(&row_ix);
 
         if col_ix == 0 {
             // 加宽行手柄：行号 + 待提交标记（选中时仍保留，不单靠颜色）
@@ -362,9 +456,10 @@ impl TableDelegate for ResultDelegate {
                 Some(RowPendingKind::Inserted) => cx.theme().success,
                 Some(RowPendingKind::Modified) => cx.theme().warning,
                 Some(RowPendingKind::Deleted) => cx.theme().danger,
+                None if selected => cx.theme().list_highlight_foreground,
                 None => cx.theme().muted_foreground,
             };
-            return with_menu(
+            let cell = bind_row_select_click(
                 div()
                     .px_1()
                     .w_full()
@@ -374,9 +469,12 @@ impl TableDelegate for ResultDelegate {
                     .justify_center()
                     .text_xs()
                     .text_color(mark_color)
-                    .child(label),
-            )
-            .into_any_element();
+                    .child(label)
+                    .id(cell_id),
+                row_ix,
+                cx,
+            );
+            return with_menu(cell).into_any_element();
         }
 
         let data_ix = col_ix - 1;
@@ -399,6 +497,7 @@ impl TableDelegate for ResultDelegate {
             // NULL 用弱化色区分，避免和字面量字符串 "NULL" 混淆
             cell = cell.text_color(cx.theme().muted_foreground);
         }
+        let cell = bind_row_select_click(cell.id(cell_id), row_ix, cx);
         with_menu(cell).into_any_element()
     }
 }
@@ -455,6 +554,7 @@ pub struct ResultsView {
     loaded_rev: u64,
     loaded_pending: usize,
     loaded_running: bool,
+    loaded_order_epoch: u64,
     /// 双击事件里没有 window，先记下请求，等下一次 render 再处理
     edit_request: Option<(usize, usize)>,
     editing: Option<EditTarget>,
@@ -521,33 +621,42 @@ impl ResultsView {
                 cx.notify();
             }
         });
-        let sub_table = cx.subscribe(&table, |this, table, event: &TableEvent, cx| {
-            match event {
-                TableEvent::DoubleClickedCell(row, col) => {
-                    // 第 0 列是行手柄，不可编辑
-                    if *col == 0 {
-                        return;
-                    }
-                    this.edit_request = Some((*row, *col - 1));
-                    cx.notify();
-                }
-                TableEvent::SelectRow(row) | TableEvent::SelectCell(row, _) => {
-                    let row = *row;
-                    table.update(cx, |table, cx| {
-                        let delegate = table.delegate_mut();
-                        if delegate.ignore_next_table_select {
-                            delegate.ignore_next_table_select = false;
+        // subscribe_in：on_click 未拦住时，仍可用 window.modifiers 做 Ctrl/Shift
+        let sub_table =
+            cx.subscribe_in(&table, window, |this, table, event: &TableEvent, window, cx| {
+                match event {
+                    TableEvent::DoubleClickedCell(row, col) => {
+                        // 第 0 列是行手柄，不可编辑
+                        if *col == 0 {
                             return;
                         }
-                        // 无修饰键的表格原生选中：与自管多选对齐为单行
-                        delegate.select_only(row);
-                        table.refresh(cx);
-                    });
-                    cx.notify();
+                        this.edit_request = Some((*row, *col - 1));
+                        cx.notify();
+                    }
+                    TableEvent::SelectRow(row) | TableEvent::SelectCell(row, _) => {
+                        let row = *row;
+                        let mods = window.modifiers();
+                        let secondary = mods.secondary(cx) || mods.control;
+                        let shift = mods.shift;
+                        table.update(cx, |table, cx| {
+                            let delegate = table.delegate_mut();
+                            if delegate.ignore_next_table_select {
+                                // 单元格 on_click 已按修饰键更新过 selected_rows
+                                delegate.ignore_next_table_select = false;
+                                return;
+                            }
+                            if secondary || shift {
+                                delegate.apply_row_click(row, secondary, shift);
+                            } else {
+                                delegate.select_only(row);
+                            }
+                            table.refresh(cx);
+                        });
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-        });
+            });
         let sub_cell = cx.subscribe(&cell_input, |this, _input, event: &InputEvent, cx| {
             match event {
                 InputEvent::PressEnter { .. } => this.accept_edit(cx),
@@ -569,6 +678,7 @@ impl ResultsView {
             loaded_rev: 0,
             loaded_pending: 0,
             loaded_running: false,
+            loaded_order_epoch: 0,
             edit_request: None,
             editing: None,
             suppress_cell_blur: false,
@@ -581,7 +691,7 @@ impl ResultsView {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let (rev, result, pending, can_page, running) = {
+        let (rev, result, pending, can_page, running, order_epoch) = {
             let state = self.state.read(cx);
             let Some(tab) = state.tab(self.tab) else {
                 return;
@@ -592,17 +702,24 @@ impl ResultsView {
                 tab.pending_changes.len(),
                 tab.is_table_tab(),
                 tab.is_running(),
+                tab.data_order_epoch,
             )
         };
-        // 运行态变化也要刷新摘要（清空结果后显示「正在执行…」）
+        // 运行态 / 排序变化也要刷新（列头图标、摘要）
         let running_changed = running != self.loaded_running;
-        if rev == self.loaded_rev && pending == self.loaded_pending && !running_changed {
+        let order_changed = order_epoch != self.loaded_order_epoch;
+        if rev == self.loaded_rev
+            && pending == self.loaded_pending
+            && !running_changed
+            && !order_changed
+        {
             return;
         }
         let result_changed = rev != self.loaded_rev;
         self.loaded_rev = rev;
         self.loaded_pending = pending;
         self.loaded_running = running;
+        self.loaded_order_epoch = order_epoch;
         if result_changed {
             self.editing = None;
         }
@@ -1094,35 +1211,25 @@ impl Render for ResultsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tick_edit(window, cx);
         let theme = cx.theme();
-        let summary = self.table.read(cx).delegate().summary.clone();
-        let has_more = self
-            .table
-            .read(cx)
-            .delegate()
-            .result()
-            .map(|r| r.has_more)
-            .unwrap_or(false);
-        let (is_table_tab, can_close_results, missing_pk, sort_columns) = {
+        let (summary, selected_n, has_more) = {
+            let delegate = self.table.read(cx).delegate();
+            (
+                delegate.summary.clone(),
+                delegate.selected_count(),
+                delegate.result().map(|r| r.has_more).unwrap_or(false),
+            )
+        };
+        let (is_table_tab, can_close_results, missing_pk) = {
             let state = self.state.read(cx);
             match state.tab(self.tab) {
-                Some(tab) => {
-                    let cols = tab
-                        .result
-                        .as_ref()
-                        .map(|r| r.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    (
-                        tab.is_table_tab(),
-                        tab.result.is_some()
-                            || !tab.statements.is_empty()
-                            || !tab.pending_changes.is_empty(),
-                        tab.is_table_tab()
-                            && tab.result.is_some()
-                            && tab.current_pk.is_empty(),
-                        cols,
-                    )
-                }
-                None => (false, false, false, Vec::new()),
+                Some(tab) => (
+                    tab.is_table_tab(),
+                    tab.result.is_some()
+                        || !tab.statements.is_empty()
+                        || !tab.pending_changes.is_empty(),
+                    tab.is_table_tab() && tab.result.is_some() && tab.current_pk.is_empty(),
+                ),
+                None => (false, false, false),
             }
         };
 
@@ -1198,53 +1305,6 @@ impl Render for ResultsView {
                                 })),
                         )
                         .child(
-                            Button::new(("table-sort", self.tab))
-                                .ghost()
-                                .icon(IconName::SortAscending)
-                                .label(t("排序"))
-                                .dropdown_menu({
-                                    let state = self.state.clone();
-                                    let tab = self.tab;
-                                    let cols = sort_columns.clone();
-                                    move |menu, _, _| {
-                                        let mut menu = menu;
-                                        for col in cols.clone() {
-                                            for (label, asc) in [
-                                                (format!("{} · {}", col, t("升序")), true),
-                                                (format!("{} · {}", col, t("降序")), false),
-                                            ] {
-                                                let state = state.clone();
-                                                let col = col.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(label).on_click(
-                                                        move |_, _, app| {
-                                                            state.update(app, |s, cx| {
-                                                                s.apply_table_sort(
-                                                                    tab,
-                                                                    Some((col.clone(), asc)),
-                                                                );
-                                                                cx.notify();
-                                                            });
-                                                        },
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                        let state = state.clone();
-                                        menu.item(
-                                            PopupMenuItem::new(t("清除排序")).on_click(
-                                                move |_, _, app| {
-                                                    state.update(app, |s, cx| {
-                                                        s.apply_table_sort(tab, None);
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                    }
-                                }),
-                        )
-                        .child(
                             Button::new(("table-refresh", self.tab))
                                 .icon(IconName::RefreshCw)
                                 .label(t("刷新"))
@@ -1281,6 +1341,17 @@ impl Render for ResultsView {
                             .text_color(theme.muted_foreground)
                             .child(summary),
                     )
+                    .when(selected_n > 0, |bar| {
+                        bar.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.list_highlight_foreground)
+                                .child(tr(
+                                    "已选 {n} 行",
+                                    &[("n", &selected_n.to_string())],
+                                )),
+                        )
+                    })
                     .when(has_more && is_table_tab, |bar| {
                         let state = self.state.clone();
                         let tab = self.tab;
@@ -1511,7 +1582,9 @@ fn statement_row(
 
 #[cfg(test)]
 mod tests {
-    use super::is_pending_insert_row;
+    use std::collections::BTreeSet;
+
+    use super::{apply_row_selection, is_pending_insert_row};
 
     #[test]
     fn stripe_filler_rows_are_not_pending_inserts() {
@@ -1522,5 +1595,44 @@ mod tests {
         assert!(is_pending_insert_row(3, 3, 1));
         assert!(!is_pending_insert_row(4, 3, 1));
         assert!(!is_pending_insert_row(2, 3, 1));
+    }
+
+    #[test]
+    fn row_selection_plain_click_selects_only() {
+        let mut selected = BTreeSet::from([0, 2]);
+        let mut anchor = Some(0);
+        assert!(!apply_row_selection(
+            &mut selected, &mut anchor, 1, false, false
+        ));
+        assert_eq!(selected.iter().copied().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(anchor, Some(1));
+    }
+
+    #[test]
+    fn row_selection_secondary_toggles() {
+        let mut selected = BTreeSet::from([0]);
+        let mut anchor = Some(0);
+        assert!(apply_row_selection(
+            &mut selected, &mut anchor, 2, true, false
+        ));
+        assert_eq!(selected.iter().copied().collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(anchor, Some(2));
+
+        assert!(apply_row_selection(
+            &mut selected, &mut anchor, 0, true, false
+        ));
+        assert_eq!(selected.iter().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(anchor, Some(0));
+    }
+
+    #[test]
+    fn row_selection_shift_selects_range() {
+        let mut selected = BTreeSet::from([1]);
+        let mut anchor = Some(1);
+        assert!(apply_row_selection(
+            &mut selected, &mut anchor, 3, false, true
+        ));
+        assert_eq!(selected.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(anchor, Some(1), "Shift 不移动锚点");
     }
 }

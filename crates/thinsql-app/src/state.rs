@@ -22,7 +22,7 @@ use thinsql_core::history::{History, HistoryEntry, now_ms};
 use thinsql_core::model::{
     ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, FkOp, ForeignKeyMeta,
     IndexColumn, IndexKind, IndexMeta, IndexOp, ObjectKind, ObjectMeta, Page, QueryResult,
-    RowChange, StructureChange, TableMeta, TableRef, table_order_clause, table_preview_sql,
+    RowChange, StructureChange, TableMeta, TableRef, table_orders_clause, table_preview_sql,
 };
 use thinsql_core::favorites::Favorites;
 use thinsql_core::saved_queries::{SavedQueries, SavedQuery, new_saved_query_id};
@@ -384,8 +384,10 @@ pub struct QueryTab {
     pub data_filter: String,
     /// 结果区内客户端查找（不改 SQL）；空表示不过滤显示
     pub result_search: String,
-    /// 表数据排序：列名 + 是否升序；None 表示不排序
-    pub data_order: Option<(String, bool)>,
+    /// 表数据多列排序：按优先级 (列名, 升序)；空表示不排序
+    pub data_order: Vec<(String, bool)>,
+    /// 排序尝试次数（含拒绝），结果表据此刷新列头图标
+    pub data_order_epoch: u64,
     pub statements: Vec<StatementLog>,
     /// 「执行所有」为 true，结果区显示语句摘要
     pub summary_mode: bool,
@@ -428,7 +430,8 @@ impl QueryTab {
             current_pk: Vec::new(),
             data_filter: String::new(),
             result_search: String::new(),
-            data_order: None,
+            data_order: Vec::new(),
+            data_order_epoch: 0,
             statements: Vec::new(),
             summary_mode: false,
             queue: VecDeque::new(),
@@ -525,6 +528,22 @@ pub fn pending_inserts(pending: &[RowChange]) -> Vec<&RowChange> {
         .iter()
         .filter(|c| matches!(c, RowChange::Insert { .. }))
         .collect()
+}
+
+/// 列头多列排序：`None` 去掉该列；`Some(asc)` 更新已有项或追加到末尾。
+pub fn merge_column_sort(order: &mut Vec<(String, bool)>, column: &str, ascending: Option<bool>) {
+    match ascending {
+        None => {
+            order.retain(|(c, _)| c != column);
+        }
+        Some(asc) => {
+            if let Some((_, existing)) = order.iter_mut().find(|(c, _)| c == column) {
+                *existing = asc;
+            } else {
+                order.push((column.to_string(), asc));
+            }
+        }
+    }
 }
 
 /// 某行某列是否已有未提交的新值（供网格直接展示，不必等提交后刷新）。
@@ -2311,7 +2330,7 @@ impl AppState {
             return;
         };
         let page = req.page.next();
-        let sql = Self::build_table_preview_sql(kind, &table, page, &filter, order.as_ref());
+        let sql = Self::build_table_preview_sql(kind, &table, page, &filter, &order);
         self.send_query(
             tab_id,
             QueryRequest {
@@ -2752,7 +2771,8 @@ impl AppState {
         tab.pending_changes.clear();
         // 保留 current_pk / last_query.table，转查询后仍可对原结果编辑删除
         tab.data_filter.clear();
-        tab.data_order = None;
+        tab.data_order.clear();
+        tab.data_order_epoch = tab.data_order_epoch.wrapping_add(1);
         tab.initial_sql = sql.clone();
         tab.title = title;
         tab.status = t("已转为查询标签").into();
@@ -2936,7 +2956,7 @@ impl AppState {
     fn table_preview_parts(
         &self,
         tab_id: TabId,
-    ) -> Option<(DriverKind, TableRef, String, Option<(String, bool)>)> {
+    ) -> Option<(DriverKind, TableRef, String, Vec<(String, bool)>)> {
         let tab = self.tab(tab_id)?;
         let table = tab.table.clone()?;
         let conn_id = tab.conn_id.as_deref()?;
@@ -2949,10 +2969,10 @@ impl AppState {
         table: &TableRef,
         page: Page,
         filter: &str,
-        order: Option<&(String, bool)>,
+        order: &[(String, bool)],
     ) -> String {
         let filter = filter.trim();
-        let order_sql = order.map(|(col, asc)| table_order_clause(kind, col, *asc));
+        let order_sql = table_orders_clause(kind, order);
         table_preview_sql(
             kind,
             table,
@@ -2987,7 +3007,7 @@ impl AppState {
             return;
         };
         let page = self.first_page();
-        let sql = Self::build_table_preview_sql(kind, &table, page, &filter, order.as_ref());
+        let sql = Self::build_table_preview_sql(kind, &table, page, &filter, &order);
         self.send_query(
             tab_id,
             QueryRequest {
@@ -3019,8 +3039,11 @@ impl AppState {
         self.refresh_table_data(tab_id);
     }
 
-    /// 设置或清除表数据排序并从第一页重查。
-    pub fn apply_table_sort(&mut self, tab_id: TabId, order: Option<(String, bool)>) {
+    /// 列头排序：`ascending=None` 清除该列；`Some` 更新或追加为下一优先级，然后从第一页重查。
+    pub fn apply_column_sort(&mut self, tab_id: TabId, column: &str, ascending: Option<bool>) {
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.data_order_epoch = tab.data_order_epoch.wrapping_add(1);
+        }
         let pending = self
             .tab(tab_id)
             .is_some_and(|tab| !tab.pending_changes.is_empty());
@@ -3033,7 +3056,7 @@ impl AppState {
                 tab.status = t("只有表数据标签可以排序").into();
                 return;
             }
-            tab.data_order = order;
+            merge_column_sort(&mut tab.data_order, column, ascending);
         }
         self.refresh_table_data(tab_id);
     }
@@ -3710,7 +3733,7 @@ impl AppState {
                                 &table,
                                 page,
                                 &filter,
-                                order.as_ref(),
+                                &order,
                             );
                             self.send_query(
                                 tab_id,
@@ -3989,8 +4012,8 @@ impl AppState {
 mod tests {
     use super::{
         AppState, ColumnCache, ConnEntry, ConnStatus, EditTarget, InFlight, QueryTab,
-        SQL_OPEN_MAX_BYTES, StatementLog, StatementStatus, TabId, pending_cell_value, store_objects,
-        store_tables_as_objects, table_tab_title,
+        SQL_OPEN_MAX_BYTES, StatementLog, StatementStatus, TabId, merge_column_sort,
+        pending_cell_value, store_objects, store_tables_as_objects, table_tab_title,
     };
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::sync::Arc;
@@ -5044,12 +5067,40 @@ mod tests {
             &table,
             next,
             "",
-            None,
+            &[],
         );
         assert_eq!(
             sql,
             "SELECT * FROM `db`.`users` LIMIT 51 OFFSET 50",
             "表预览下一页必须重建带 next offset 与 probe_limit 的 SQL"
+        );
+    }
+
+    #[test]
+    fn merge_column_sort_appends_updates_and_clears() {
+        let mut order = Vec::new();
+        merge_column_sort(&mut order, "id", Some(false));
+        merge_column_sort(&mut order, "name", Some(true));
+        assert_eq!(order, vec![("id".into(), false), ("name".into(), true)]);
+        merge_column_sort(&mut order, "id", Some(true));
+        assert_eq!(order, vec![("id".into(), true), ("name".into(), true)]);
+        merge_column_sort(&mut order, "id", None);
+        assert_eq!(order, vec![("name".into(), true)]);
+    }
+
+    #[test]
+    fn build_table_preview_sql_includes_multi_column_order() {
+        let table = TableRef::new(Some("db".into()), "users");
+        let sql = AppState::build_table_preview_sql(
+            DriverKind::MySql,
+            &table,
+            Page::with_limit(50),
+            "",
+            &[("id".into(), false), ("name".into(), true)],
+        );
+        assert_eq!(
+            sql,
+            "SELECT * FROM `db`.`users` ORDER BY `id` DESC, `name` ASC LIMIT 51 OFFSET 0"
         );
     }
 

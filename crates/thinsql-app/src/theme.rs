@@ -90,11 +90,15 @@ fn apply_brand_primary(colors: &mut ThemeColor) {
     colors.sidebar_primary = primary;
     colors.sidebar_primary_foreground = on_primary;
 
-    // 弱对比选中：淡洗底，描边用降饱和灰蓝
+    // table_active 跟 table_hover 走同一色；真正悬停观感以 tokens.table_hover 为准
+    // （results 选中行也画这个 token，避免和未选中悬停两套效果）
+    let hover_fill = primary.opacity(0.14);
     colors.selection = primary.opacity(0.16);
-    colors.list_active = primary.opacity(0.14);
+    colors.list_hover = hover_fill;
+    colors.list_active = hover_fill;
     colors.list_active_border = soft_border.opacity(0.55);
-    colors.table_active = primary.opacity(0.14);
+    colors.table_hover = hover_fill;
+    colors.table_active = hover_fill;
     colors.table_active_border = soft_border.opacity(0.55);
     colors.list_highlight_foreground = primary;
 }

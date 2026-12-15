@@ -62,6 +62,20 @@ pub fn table_order_clause(kind: DriverKind, column: &str, ascending: bool) -> St
     format!("{} {dir}", quote_ident(column, q))
 }
 
+/// 多列排序：按优先级拼接，空列表返回 None。
+pub fn table_orders_clause(kind: DriverKind, orders: &[(String, bool)]) -> Option<String> {
+    if orders.is_empty() {
+        return None;
+    }
+    Some(
+        orders
+            .iter()
+            .map(|(col, asc)| table_order_clause(kind, col, *asc))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
 /// 生成"预览整张表"的 SQL。分页由我们控制，因此可以安全地 LIMIT/OFFSET，
 /// 不需要把用户手写的语句包成子查询。
 ///
@@ -753,6 +767,14 @@ mod tests {
             sql,
             "SELECT * FROM `db`.`users` ORDER BY `id` DESC LIMIT 51 OFFSET 0"
         );
+    }
+
+    #[test]
+    fn table_orders_clause_joins_multiple_columns() {
+        let orders = [("id".into(), false), ("name".into(), true)];
+        let clause = table_orders_clause(DriverKind::MySql, &orders).expect("有排序");
+        assert_eq!(clause, "`id` DESC, `name` ASC");
+        assert!(table_orders_clause(DriverKind::MySql, &[]).is_none());
     }
 
     #[test]

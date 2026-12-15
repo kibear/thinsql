@@ -49,7 +49,7 @@ pub use model::{
     ApplyOutcome, ColumnMeta, ColumnOp, ColumnSpec, ConnectionConfig, DriverKind, FkOp,
     ForeignKeyMeta, IndexColumn, IndexKind, IndexMeta, IndexOp, IndexOrder, ObjectKind,
     ObjectMeta, Page, QueryResult, ResultColumn, RowChange, SchemaMeta, SslMode, StructureChange,
-    TableKind, TableMeta, TableRef, table_order_clause, table_preview_sql,
+    TableKind, TableMeta, TableRef, table_order_clause, table_orders_clause, table_preview_sql,
 };
 pub use provider::{Capabilities, DatabaseProvider, EscapeStyle, Registry};
 pub use value::Value;
