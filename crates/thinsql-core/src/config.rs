@@ -96,6 +96,12 @@ fn system_locale() -> String {
         .unwrap_or_default()
 }
 
+/// 与启动窗口 `window_min_size` 对齐；持久化宽高不得低于此值。
+pub const WINDOW_MIN_WIDTH: f32 = 960.0;
+pub const WINDOW_MIN_HEIGHT: f32 = 640.0;
+pub const WINDOW_DEFAULT_WIDTH: f32 = 1280.0;
+pub const WINDOW_DEFAULT_HEIGHT: f32 = 800.0;
+
 /// 全局应用设置。旧 config.json 缺整个字段也能加载：`#[serde(default)]` 兜底。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -121,6 +127,16 @@ pub struct AppSettings {
     /// 上次导出文件所在目录；空串表示回退到用户主目录。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_export_dir: String,
+    /// 上次窗口宽（逻辑像素）；启动时恢复。
+    pub window_width: f32,
+    /// 上次窗口高（逻辑像素）；启动时恢复。
+    pub window_height: f32,
+    /// 上次窗口左上角 x；启动时恢复。
+    pub window_x: f32,
+    /// 上次窗口左上角 y；启动时恢复。
+    pub window_y: f32,
+    /// 上次是否最大化；启动时按 Maximized 打开（bounds 仍用上面的还原尺寸）。
+    pub window_maximized: bool,
 }
 
 impl Default for AppSettings {
@@ -138,6 +154,11 @@ impl Default for AppSettings {
             log_level: LogLevelPref::Info,
             language: LanguagePref::System,
             last_export_dir: String::new(),
+            window_width: WINDOW_DEFAULT_WIDTH,
+            window_height: WINDOW_DEFAULT_HEIGHT,
+            window_x: 0.0,
+            window_y: 0.0,
+            window_maximized: false,
         }
     }
 }
@@ -152,6 +173,21 @@ impl AppSettings {
         self.default_page_limit = self.default_page_limit.clamp(10, 5_000);
         self.max_loaded_rows = self.max_loaded_rows.clamp(1_000, 1_000_000);
         self.history_limit = self.history_limit.clamp(10, 5_000);
+        // NaN/负值用默认；再收拢到最小窗口以下。
+        if !self.window_width.is_finite() || self.window_width <= 0.0 {
+            self.window_width = WINDOW_DEFAULT_WIDTH;
+        }
+        if !self.window_height.is_finite() || self.window_height <= 0.0 {
+            self.window_height = WINDOW_DEFAULT_HEIGHT;
+        }
+        self.window_width = self.window_width.max(WINDOW_MIN_WIDTH);
+        self.window_height = self.window_height.max(WINDOW_MIN_HEIGHT);
+        if !self.window_x.is_finite() {
+            self.window_x = 0.0;
+        }
+        if !self.window_y.is_finite() {
+            self.window_y = 0.0;
+        }
         self
     }
 
@@ -557,6 +593,11 @@ mod tests {
             settings.font_family_override().is_none(),
             "默认字体为空串，表示跟随系统"
         );
+        assert_eq!(settings.window_width, WINDOW_DEFAULT_WIDTH);
+        assert_eq!(settings.window_height, WINDOW_DEFAULT_HEIGHT);
+        assert_eq!(settings.window_x, 0.0);
+        assert_eq!(settings.window_y, 0.0);
+        assert!(!settings.window_maximized);
     }
 
     #[test]
@@ -598,6 +639,33 @@ mod tests {
         let loaded = AppConfig::load_from(&path);
         assert_eq!(loaded.settings.default_page_limit, 100);
         assert_eq!(loaded.settings.history_limit, 500, "缺省字段逐个回退默认值");
+        assert_eq!(
+            loaded.settings.window_width, WINDOW_DEFAULT_WIDTH,
+            "旧配置缺窗口字段时回退默认宽"
+        );
+        assert_eq!(loaded.settings.window_height, WINDOW_DEFAULT_HEIGHT);
+        assert!(!loaded.settings.window_maximized);
+    }
+
+    #[test]
+    fn window_geometry_round_trips_through_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.settings.window_width = 1600.0;
+        cfg.settings.window_height = 900.0;
+        cfg.settings.window_x = 120.0;
+        cfg.settings.window_y = 80.0;
+        cfg.settings.window_maximized = true;
+        cfg.save_to(&path).unwrap();
+
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.settings.window_width, 1600.0);
+        assert_eq!(loaded.settings.window_height, 900.0);
+        assert_eq!(loaded.settings.window_x, 120.0);
+        assert_eq!(loaded.settings.window_y, 80.0);
+        assert!(loaded.settings.window_maximized);
     }
 
     #[test]
@@ -609,6 +677,9 @@ mod tests {
         settings.font_size = 100.0;
         settings.mono_font_size = 0.5;
         settings.font_family = "  Noto Sans CJK SC  ".into();
+        settings.window_width = 100.0;
+        settings.window_height = f32::NAN;
+        settings.window_x = f32::INFINITY;
 
         let clamped = settings.clamped();
         assert_eq!(clamped.default_page_limit, 10);
@@ -617,6 +688,9 @@ mod tests {
         assert_eq!(clamped.font_size, 24.0);
         assert_eq!(clamped.mono_font_size, 9.0);
         assert_eq!(clamped.font_family_override(), Some("Noto Sans CJK SC"));
+        assert_eq!(clamped.window_width, WINDOW_MIN_WIDTH);
+        assert_eq!(clamped.window_height, WINDOW_DEFAULT_HEIGHT);
+        assert_eq!(clamped.window_x, 0.0);
     }
 
     #[test]

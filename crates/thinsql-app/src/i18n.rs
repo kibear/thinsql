@@ -177,6 +177,8 @@ static EN: &[(&str, &str)] = &[
     ("连接名称不能为空", "Connection name cannot be empty"),
     ("连接名称", "Connection name"),
     ("本地 MySQL", "Local MySQL"),
+    ("本地 PostgreSQL", "Local PostgreSQL"),
+    ("本地 Oracle", "Local Oracle"),
     ("主机", "Host"),
     ("端口", "Port"),
     ("用户名", "Username"),

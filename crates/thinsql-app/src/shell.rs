@@ -26,6 +26,7 @@ pub struct Shell {
     workspace: Entity<WorkspacePanel>,
     sidebar: Entity<SidebarPanel>,
     _sub: Subscription,
+    _bounds_sub: Subscription,
 }
 
 impl Shell {
@@ -35,15 +36,40 @@ impl Shell {
             let workspace = cx.new(|cx| WorkspacePanel::new(state.clone(), window, cx));
             let sidebar =
                 cx.new(|cx| SidebarPanel::new(state.clone(), workspace.clone(), window, cx));
-            let sub = cx.observe(&state, |_, _, cx| cx.notify());
+            let sub = cx.observe(&state, |_: &mut Self, _, cx| cx.notify());
+            let bounds_sub =
+                cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
+                    this.persist_window_geometry(window, cx);
+                });
 
             Self {
                 state,
                 workspace,
                 sidebar,
                 _sub: sub,
+                _bounds_sub: bounds_sub,
             }
         })
+    }
+
+    /// 窗口缩放/移动/最大化后写入配置，下次启动恢复。
+    fn persist_window_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) => (bounds, true),
+            // 全屏只记还原尺寸，下次不抢全屏
+            WindowBounds::Fullscreen(bounds) => (bounds, false),
+        };
+        self.state.update(cx, |state, _| {
+            let mut settings = state.config.settings.clone();
+            settings.window_x = f32::from(bounds.origin.x);
+            settings.window_y = f32::from(bounds.origin.y);
+            settings.window_width = f32::from(bounds.size.width);
+            settings.window_height = f32::from(bounds.size.height);
+            settings.window_maximized = maximized;
+            state.config.settings = settings.clamped();
+            state.config.save_async();
+        });
     }
 
     /// 单行 TitleBar：工具按钮在左，连接名/设置在右；窗口控件由 TitleBar 自绘。

@@ -218,12 +218,27 @@ struct TestState {
     running: bool,
 }
 
+/// 新建连接时按数据库类型预填的默认名称。
+fn default_connection_name(kind: DriverKind) -> &'static str {
+    match kind {
+        DriverKind::MySql => t("本地 MySQL"),
+        DriverKind::Postgres => t("本地 PostgreSQL"),
+        DriverKind::Oracle => t("本地 Oracle"),
+    }
+}
+
+/// 仍是自动预填名时才随类型切换改名，避免覆盖用户手改。
+fn is_auto_default_connection_name(name: &str) -> bool {
+    name == t("本地 MySQL") || name == t("本地 PostgreSQL") || name == t("本地 Oracle")
+}
+
 /// 数据库类型选择。它自己是一个实体，这样切换时不需要重建成个弹窗。
 struct KindPicker {
     kind: DriverKind,
     agent_id: Option<String>,
     /// (id, display_name, pending_restart)
     agents: Vec<(String, String, bool)>,
+    name: Entity<InputState>,
     port: Entity<InputState>,
 }
 
@@ -232,6 +247,7 @@ impl Render for KindPicker {
         let theme = cx.theme();
         let mut row = div().h_flex().gap_1().flex_wrap();
         for kind in [DriverKind::MySql, DriverKind::Postgres, DriverKind::Oracle] {
+            let name = self.name.clone();
             let port = self.port.clone();
             let selected = self.agent_id.is_none() && self.kind == kind;
             row = row.child(
@@ -246,6 +262,11 @@ impl Render for KindPicker {
                         this.agent_id = None;
                         port.update(cx, |input, cx| {
                             input.set_value(kind.default_port().to_string(), window, cx);
+                        });
+                        name.update(cx, |input, cx| {
+                            if is_auto_default_connection_name(input.value().as_ref()) {
+                                input.set_value(default_connection_name(kind), window, cx);
+                            }
                         });
                         cx.notify();
                     })),
@@ -359,7 +380,7 @@ pub fn open_connection_dialog(
                 existing_cfg
                     .as_ref()
                     .map(|cfg| cfg.name.clone())
-                    .unwrap_or_else(|| t("本地 MySQL").into()),
+                    .unwrap_or_else(|| default_connection_name(kind).into()),
             )
     });
     let host = cx.new(|cx| {
@@ -500,6 +521,7 @@ pub fn open_connection_dialog(
         kind,
         agent_id: initial_agent,
         agents,
+        name: name.clone(),
         port: port.clone(),
     });
     let ssl_picker = cx.new(|_| SslPicker {
@@ -835,7 +857,11 @@ pub fn open_delete_connection_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::{FormValues, assemble_config, next_connection_id, parse_port};
+    use super::{
+        FormValues, assemble_config, default_connection_name, is_auto_default_connection_name,
+        next_connection_id, parse_port,
+    };
+    use crate::i18n::t;
     use std::collections::HashSet;
     use thinsql_core::model::{ConnectionConfig, DriverKind};
 
@@ -852,6 +878,19 @@ mod tests {
     fn connection_ids_are_unique_even_within_the_same_millisecond() {
         let ids: HashSet<String> = (0..1000).map(|_| next_connection_id()).collect();
         assert_eq!(ids.len(), 1000, "连接 id 不允许碰撞");
+    }
+
+    #[test]
+    fn default_connection_name_follows_driver_kind() {
+        assert_eq!(default_connection_name(DriverKind::MySql), t("本地 MySQL"));
+        assert_eq!(
+            default_connection_name(DriverKind::Postgres),
+            t("本地 PostgreSQL")
+        );
+        assert_eq!(default_connection_name(DriverKind::Oracle), t("本地 Oracle"));
+        assert!(is_auto_default_connection_name(t("本地 MySQL")));
+        assert!(is_auto_default_connection_name(t("本地 PostgreSQL")));
+        assert!(!is_auto_default_connection_name("我的库"));
     }
 
     fn form_values(name: &str, port: &str) -> FormValues {

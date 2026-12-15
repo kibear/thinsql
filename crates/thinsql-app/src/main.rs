@@ -21,13 +21,23 @@ fn window_icon() -> Option<Arc<image::RgbaImage>> {
     }
 }
 
-fn window_options() -> WindowOptions {
+fn window_options(settings: &thinsql_core::config::AppSettings) -> WindowOptions {
+    use thinsql_core::config::{WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
+
+    let s = settings.clone().clamped();
+    let bounds = Bounds {
+        origin: point(px(s.window_x), px(s.window_y)),
+        size: size(px(s.window_width), px(s.window_height)),
+    };
+    let window_bounds = if s.window_maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
+
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: Default::default(),
-            size: size(px(1280.), px(800.)),
-        })),
-        window_min_size: Some(size(px(960.), px(640.))),
+        window_bounds: Some(window_bounds),
+        window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
         // Linux/X11 默认 Server SSD，不请求 Client 时系统仍画浅色标题栏，
         // TitleBar 只能画在下面，看起来顶栏还是白的。
         window_decorations: Some(WindowDecorations::Client),
@@ -81,7 +91,7 @@ fn main() {
             thinsql_app::actions::init(cx);
             theme::apply(&settings, cx);
 
-            gpui_kit::open_window(window_options(), cx, |window, cx| {
+            gpui_kit::open_window(window_options(&settings), cx, |window, cx| {
                 #[cfg(target_os = "linux")]
                 platform_x11::install_window_properties();
 
