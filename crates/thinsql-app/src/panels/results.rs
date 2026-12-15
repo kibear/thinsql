@@ -104,7 +104,44 @@ impl ResultDelegate {
         self.result.as_deref()
     }
 
+    /// 结果内查找后的数据行下标（不含待插入草稿行）。
+    fn visible_base_indices(&self, cx: &App) -> Vec<usize> {
+        let Some(result) = self.result() else {
+            return Vec::new();
+        };
+        let needle = self
+            .state
+            .read(cx)
+            .tab(self.tab)
+            .map(|t| t.result_search.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if needle.is_empty() {
+            return (0..result.rows.len()).collect();
+        }
+        result
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.iter()
+                    .any(|v| v.display().to_ascii_lowercase().contains(&needle))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 可视行 → 底层数据行下标（插入草稿仍用 `base + offset` 语义）。
+    fn map_visual_row(&self, visual_ix: usize, cx: &App) -> usize {
+        let indices = self.visible_base_indices(cx);
+        if visual_ix < indices.len() {
+            return indices[visual_ix];
+        }
+        let base = self.result().map(|r| r.rows.len()).unwrap_or(0);
+        base + (visual_ix - indices.len())
+    }
+
     fn pending_kind_for_row(&self, row_ix: usize, cx: &App) -> Option<RowPendingKind> {
+        let row_ix = self.map_visual_row(row_ix, cx);
         let state = self.state.read(cx);
         let tab = state.tab(self.tab)?;
         if tab.pending_changes.is_empty() {
@@ -172,7 +209,7 @@ impl TableDelegate for ResultDelegate {
     }
 
     fn rows_count(&self, cx: &App) -> usize {
-        let base = self.result().map(|r| r.rows.len()).unwrap_or(0);
+        let base = self.visible_base_indices(cx).len();
         let inserts = self
             .state
             .read(cx)
@@ -300,7 +337,11 @@ impl TableDelegate for ResultDelegate {
                         return menu;
                     }
                     let data_ix = col_ix - 1;
-                    fill_cell_menu(menu, window, menu_cx, state.clone(), tab, row_ix, data_ix)
+                    let mapped = table
+                        .read(menu_cx)
+                        .delegate()
+                        .map_visual_row(row_ix, menu_cx);
+                    fill_cell_menu(menu, window, menu_cx, state.clone(), tab, mapped, data_ix)
                 })
         };
 
@@ -364,6 +405,7 @@ impl TableDelegate for ResultDelegate {
 
 impl ResultDelegate {
     fn display_value(&self, row_ix: usize, col_ix: usize, cx: &App) -> Value {
+        let row_ix = self.map_visual_row(row_ix, cx);
         let result = match self.result() {
             Some(result) => result,
             None => return Value::Null,
@@ -420,6 +462,7 @@ pub struct ResultsView {
     suppress_cell_blur: bool,
     cell_input: Entity<InputState>,
     filter_input: Entity<InputState>,
+    search_input: Entity<InputState>,
     show_preview: bool,
     _subs: Vec<Subscription>,
 }
@@ -454,6 +497,29 @@ impl ResultsView {
             InputState::new(window, cx)
                 .placeholder(t("筛选条件，例如 id > 10"))
                 .default_value(initial_filter)
+        });
+        let initial_search = state
+            .read(cx)
+            .tab(tab)
+            .map(|t| t.result_search.clone())
+            .unwrap_or_default();
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("结果内查找"))
+                .default_value(initial_search)
+        });
+        let sub_search = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                let q = input.read(cx).value().to_string();
+                this.state.update(cx, |state, cx| {
+                    if let Some(tab) = state.tab_mut(this.tab) {
+                        tab.result_search = q;
+                    }
+                    cx.notify();
+                });
+                this.table.update(cx, |table, cx| table.refresh(cx));
+                cx.notify();
+            }
         });
         let sub_table = cx.subscribe(&table, |this, table, event: &TableEvent, cx| {
             match event {
@@ -508,8 +574,9 @@ impl ResultsView {
             suppress_cell_blur: false,
             cell_input,
             filter_input,
+            search_input,
             show_preview: false,
-            _subs: vec![sub_state, sub_table, sub_cell],
+            _subs: vec![sub_state, sub_table, sub_cell, sub_search],
         }
     }
 
@@ -823,6 +890,49 @@ fn fill_cell_menu(
     let jumps = state.read(cx).foreign_key_jumps(tab, row, col);
     let mut menu = menu.item(PopupMenuItem::separator());
 
+    let filter_bits = {
+        let app = state.read(cx);
+        app.tab(tab).and_then(|t| {
+            if !t.is_table_tab() {
+                return None;
+            }
+            let result = t.result.as_ref()?;
+            let col_meta = result.columns.get(col)?;
+            let value = result.rows.get(row)?.get(col)?.display();
+            let kind = t
+                .conn_id
+                .as_deref()
+                .and_then(|id| app.entry(id).map(|e| e.cfg.kind))?;
+            Some((col_meta.name.clone(), value, kind))
+        })
+    };
+    if let Some((col_name, value, kind)) = filter_bits {
+        use crate::state::QueryTab;
+        use thinsql_core::value::EscapeStyle;
+        let quote = kind.identifier_quote();
+        let escape = match kind {
+            thinsql_core::DriverKind::MySql => EscapeStyle::Backslash,
+            _ => EscapeStyle::Standard,
+        };
+        let eq = QueryTab::table_filter_equals(quote, escape, &col_name, &value);
+        let like = QueryTab::table_filter_contains(quote, escape, &col_name, &value);
+        let s = state.clone();
+        menu = menu.item(PopupMenuItem::new(t("筛选等于")).on_click(move |_, _, app| {
+            s.update(app, |state, cx| {
+                state.apply_table_filter(tab, eq.clone());
+                cx.notify();
+            });
+        }));
+        let s = state.clone();
+        menu = menu.item(PopupMenuItem::new(t("筛选包含")).on_click(move |_, _, app| {
+            s.update(app, |state, cx| {
+                state.apply_table_filter(tab, like.clone());
+                cx.notify();
+            });
+        }));
+        menu = menu.item(PopupMenuItem::separator());
+    }
+
     if !jumps.is_empty() {
         let state = state.clone();
         let sub = PopupMenu::build(window, cx, move |menu, _, _| {
@@ -1043,6 +1153,12 @@ impl Render for ResultsView {
                     .py_1()
                     .border_b_1()
                     .border_color(theme.border)
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .min_w_0()
+                            .child(Input::new(&self.search_input)),
+                    )
                     .when(is_table_tab, |bar| {
                         bar.child(
                             div()

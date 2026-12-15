@@ -48,7 +48,7 @@ scripts/dev-setup-linux.sh    # 首次构建必跑：native/lib 软链
    - **同时**在 [`crates/thinsql-app/src/i18n.rs`](crates/thinsql-app/src/i18n.rs) 的 `EN` 表登记英文；只写 `t("…")` 不登记 = 英文界面仍显示中文，算未完成。
    - 语言启动时定，不热切换。新增文案的 checklist：调用点 → `i18n.rs` EN 条目 → 必要时按文件分区注释归类。
 7. **新增数据库**：内置库只加 `drivers/<name>.rs` + `create` 一行，不向公共层扩散分支。可选扩展库走 Agent 通道（`drivers/agent/` + 安装包），不把 MySQL/PG/Oracle 改成可热换进程。
-8. **混合驱动**：内置驱动随应用发版；Agent 装到 `THINSQL_DRIVERS_DIR` 或 `~/.local/share/thinsql/drivers/<id>/`，替换后标「待重启」，重连或重启应用生效。本期连接对话框不暴露 Agent 库。设计见 `docs/superpowers/specs/2026-12-03-hybrid-driver-manager-design.md`。
+8. **混合驱动**：内置驱动随应用发版；Agent 装到 `THINSQL_DRIVERS_DIR` 或 `~/.local/share/thinsql/drivers/<id>/`，替换后标「待重启」，重连或重启应用生效。**连接对话框可选用已安装 Agent**（`ConnectionConfig.agent_id` → `Registry::create_agent`）；设计见 `docs/superpowers/specs/2026-12-03-hybrid-driver-manager-design.md` 与 `docs/superpowers/specs/2026-12-15-agent-connection-dialog-design.md`。近端功能边界见 `docs/superpowers/specs/2026-12-15-feature-gap-milestone.md`。
 
 ## 功能 → 入口
 
@@ -116,3 +116,7 @@ THINSQL_TEST_ORACLE=1 THINSQL_TEST_ORACLE_PASS=oracle \
 
 - `docs/spikes/2026-11-16-gpui-kit-spike.md` — gpui-kit 选型与平台笔记  
 - `docs/reviews/2026-11-18-correctness-audit.md` — 正确性审计与驱动/会话风险点  
+- `docs/superpowers/specs/2026-12-15-feature-gap-milestone.md` — 对照别的客户端的近端里程碑与刻意不做项  
+- `docs/superpowers/specs/2026-12-15-metadata-sql-completion-design.md` — 元数据 SQL 补全  
+- `docs/superpowers/specs/2026-12-15-agent-connection-dialog-design.md` — Agent 接入连接对话框  
+

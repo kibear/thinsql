@@ -18,9 +18,11 @@ use gpui_kit::*;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use thinsql_core::config::secret;
+use thinsql_core::list_drivers;
 use thinsql_core::model::{ConnectionConfig, DriverKind, SslMode, ssh_secret_ref_for};
 use thinsql_core::provider::Registry;
 use thinsql_core::ssh_tunnel;
+use thinsql_core::{DriverSource, DriverStatus};
 
 use crate::i18n::{t, tr};
 use crate::state::AppState;
@@ -52,6 +54,11 @@ fn next_connection_id() -> String {
     format!("c{nanos}-{seq}")
 }
 
+/// 连接颜色色板（存 hex）。
+pub const CONNECTION_COLORS: &[&str] = &[
+    "#6b8fd4", "#5cb85c", "#f0ad4e", "#d9534f", "#5bc0de", "#9b59b6", "#34495e", "#e67e22",
+];
+
 /// 弹窗表单的原始值。保存与测试连接共用同一条组装路径，校验只写一处。
 struct FormValues {
     name: String,
@@ -61,6 +68,8 @@ struct FormValues {
     database: String,
     group: String,
     kind: DriverKind,
+    agent_id: Option<String>,
+    color: Option<String>,
     ssl: SslMode,
     ssh_enabled: bool,
     ssh_host: String,
@@ -107,6 +116,9 @@ fn assemble_config(
             cfg
         }
     };
+    cfg.kind = values.kind;
+    cfg.agent_id = values.agent_id.clone();
+    cfg.color = values.color.clone();
     cfg.host = values.host.clone();
     cfg.port = port;
     cfg.user = values.user.clone();
@@ -139,7 +151,11 @@ fn test_connection_task(
 ) -> Result<Duration, thinsql_core::Error> {
     let started = Instant::now();
     let (effective, _tunnel) = ssh_tunnel::maybe_open(&cfg, ssh_password.as_deref())?;
-    let mut provider = Registry::create(cfg.kind)?;
+    let mut provider = if let Some(agent_id) = cfg.agent_id.as_deref() {
+        Registry::create_agent(agent_id)?
+    } else {
+        Registry::create(cfg.kind)?
+    };
     let outcome = provider.connect(&effective, password.as_deref());
     let elapsed = started.elapsed();
     let _ = provider.disconnect();
@@ -205,35 +221,109 @@ struct TestState {
 /// 数据库类型选择。它自己是一个实体，这样切换时不需要重建成个弹窗。
 struct KindPicker {
     kind: DriverKind,
+    agent_id: Option<String>,
+    /// (id, display_name, pending_restart)
+    agents: Vec<(String, String, bool)>,
     port: Entity<InputState>,
 }
 
 impl Render for KindPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        div()
-            .h_flex()
-            .gap_1()
-            .children(
-                [DriverKind::MySql, DriverKind::Postgres, DriverKind::Oracle]
-                    .into_iter()
-                    .map(|kind| {
-                        let port = self.port.clone();
-                        Button::new(format!("kind-{}", kind.display_name()))
-                            .ghost()
-                            .selected(self.kind == kind)
-                            .icon(driver_brand_icon(kind))
-                            .label(kind.display_name())
-                            .text_color(theme.foreground)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.kind = kind;
-                                port.update(cx, |input, cx| {
-                                    input.set_value(kind.default_port().to_string(), window, cx);
-                                });
-                                cx.notify();
-                            }))
-                    }),
-            )
+        let mut row = div().h_flex().gap_1().flex_wrap();
+        for kind in [DriverKind::MySql, DriverKind::Postgres, DriverKind::Oracle] {
+            let port = self.port.clone();
+            let selected = self.agent_id.is_none() && self.kind == kind;
+            row = row.child(
+                Button::new(format!("kind-{}", kind.display_name()))
+                    .ghost()
+                    .selected(selected)
+                    .icon(driver_brand_icon(kind))
+                    .label(kind.display_name())
+                    .text_color(theme.foreground)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.kind = kind;
+                        this.agent_id = None;
+                        port.update(cx, |input, cx| {
+                            input.set_value(kind.default_port().to_string(), window, cx);
+                        });
+                        cx.notify();
+                    })),
+            );
+        }
+        for (idx, (id, name, pending)) in self.agents.iter().cloned().enumerate() {
+            let selected = self.agent_id.as_deref() == Some(id.as_str());
+            let label = if pending {
+                format!("{name} ({})", t("待重启"))
+            } else {
+                name.clone()
+            };
+            row = row.child(
+                Button::new(("agent-kind", idx))
+                    .ghost()
+                    .selected(selected)
+                    .label(label)
+                    .text_color(theme.foreground)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.agent_id = Some(id.clone());
+                        this.kind = DriverKind::Postgres;
+                        cx.notify();
+                    })),
+            );
+        }
+        row
+    }
+}
+
+struct ColorPicker {
+    color: Option<String>,
+}
+
+fn parse_hex_color(hex: &str) -> Option<u32> {
+    let s = hex.trim().trim_start_matches('#');
+    u32::from_str_radix(s, 16).ok()
+}
+
+impl Render for ColorPicker {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut row = div().h_flex().gap_1().items_center();
+        row = row.child(
+            Button::new("color-none")
+                .ghost()
+                .selected(self.color.is_none())
+                .label(t("无"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.color = None;
+                    cx.notify();
+                })),
+        );
+        for (idx, hex) in CONNECTION_COLORS.iter().enumerate() {
+            let selected = self.color.as_deref() == Some(*hex);
+            let color = (*hex).to_string();
+            let fill: Hsla = parse_hex_color(hex)
+                .map(|v| rgb(v).into())
+                .unwrap_or(theme.primary);
+            row = row.child(
+                div()
+                    .id(("color-swatch", idx))
+                    .size_6()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if selected {
+                        theme.foreground
+                    } else {
+                        theme.border
+                    })
+                    .bg(fill)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.color = Some(color.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+        row
     }
 }
 
@@ -387,8 +477,29 @@ pub fn open_connection_dialog(
             )
     });
 
+    let agents: Vec<(String, String, bool)> = list_drivers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.source == DriverSource::Agent)
+        .filter(|e| {
+            matches!(
+                e.status,
+                DriverStatus::Ready | DriverStatus::PendingRestart
+            )
+        })
+        .map(|e| {
+            (
+                e.id,
+                e.display_name,
+                e.status == DriverStatus::PendingRestart,
+            )
+        })
+        .collect();
+    let initial_agent = existing_cfg.as_ref().and_then(|c| c.agent_id.clone());
     let kind_picker = cx.new(|_| KindPicker {
         kind,
+        agent_id: initial_agent,
+        agents,
         port: port.clone(),
     });
     let ssl_picker = cx.new(|_| SslPicker {
@@ -396,6 +507,9 @@ pub fn open_connection_dialog(
             .as_ref()
             .map(|cfg| cfg.ssl)
             .unwrap_or_default(),
+    });
+    let color_picker = cx.new(|_| ColorPicker {
+        color: existing_cfg.as_ref().and_then(|c| c.color.clone()),
     });
     let ssh_toggle = cx.new(|_| SshToggle {
         enabled: existing_cfg
@@ -415,6 +529,7 @@ pub fn open_connection_dialog(
     let save_group = group.clone();
     let save_kind = kind_picker.clone();
     let save_ssl = ssl_picker.clone();
+    let save_color = color_picker.clone();
     let save_ssh_toggle = ssh_toggle.clone();
     let save_ssh_host = ssh_host.clone();
     let save_ssh_port = ssh_port.clone();
@@ -436,6 +551,7 @@ pub fn open_connection_dialog(
         let group = save_group.clone();
         let kind_picker = save_kind.clone();
         let ssl_picker = save_ssl.clone();
+        let color_picker = save_color.clone();
         let ssh_toggle = save_ssh_toggle.clone();
         let ssh_host = save_ssh_host.clone();
         let ssh_port = save_ssh_port.clone();
@@ -454,25 +570,31 @@ pub fn open_connection_dialog(
             let group = group.clone();
             let kind_picker = kind_picker.clone();
             let ssl_picker = ssl_picker.clone();
+            let color_picker = color_picker.clone();
             let ssh_toggle = ssh_toggle.clone();
             let ssh_host = ssh_host.clone();
             let ssh_port = ssh_port.clone();
             let ssh_user = ssh_user.clone();
             let ssh_key = ssh_key.clone();
-            move |app: &App| FormValues {
-                name: name.read(app).value().to_string(),
-                host: host.read(app).value().to_string(),
-                port: port.read(app).value().to_string(),
-                user: user.read(app).value().to_string(),
-                database: database.read(app).value().to_string(),
-                group: group.read(app).value().to_string(),
-                kind: kind_picker.read(app).kind,
-                ssl: ssl_picker.read(app).mode,
-                ssh_enabled: ssh_toggle.read(app).enabled,
-                ssh_host: ssh_host.read(app).value().to_string(),
-                ssh_port: ssh_port.read(app).value().to_string(),
-                ssh_user: ssh_user.read(app).value().to_string(),
-                ssh_key_path: ssh_key.read(app).value().to_string(),
+            move |app: &App| {
+                let kp = kind_picker.read(app);
+                FormValues {
+                    name: name.read(app).value().to_string(),
+                    host: host.read(app).value().to_string(),
+                    port: port.read(app).value().to_string(),
+                    user: user.read(app).value().to_string(),
+                    database: database.read(app).value().to_string(),
+                    group: group.read(app).value().to_string(),
+                    kind: kp.kind,
+                    agent_id: kp.agent_id.clone(),
+                    color: color_picker.read(app).color.clone(),
+                    ssl: ssl_picker.read(app).mode,
+                    ssh_enabled: ssh_toggle.read(app).enabled,
+                    ssh_host: ssh_host.read(app).value().to_string(),
+                    ssh_port: ssh_port.read(app).value().to_string(),
+                    ssh_user: ssh_user.read(app).value().to_string(),
+                    ssh_key_path: ssh_key.read(app).value().to_string(),
+                }
             }
         };
 
@@ -483,6 +605,7 @@ pub fn open_connection_dialog(
             let ssh_password = ssh_password.clone();
             let base_cfg = base_cfg.clone();
             let test_state = test_state.clone();
+            let kind_picker = kind_picker.clone();
             Button::new("test-connection")
                 .icon(named_icon(gpui_kit::assets::IconName::Plug))
                 .label(t("测试连接"))
@@ -492,6 +615,21 @@ pub fn open_connection_dialog(
                         return;
                     }
                     let values = read_form(app);
+                    if let Some(aid) = values.agent_id.as_deref()
+                        && kind_picker
+                            .read(app)
+                            .agents
+                            .iter()
+                            .any(|(id, _, pending)| id == aid && *pending)
+                    {
+                        window.push_notification(
+                            Notification::info(t(
+                                "该驱动已更新，请重连或重启应用后再测试",
+                            )),
+                            app,
+                        );
+                        return;
+                    }
                     let cfg = match assemble_config(base_cfg.clone(), &values, default_read_only) {
                         Ok(cfg) => cfg,
                         Err(message) => {
@@ -619,6 +757,13 @@ pub fn open_connection_dialog(
                             .child(div().text_xs().child(t("数据库类型")))
                             .child(kind_picker.clone()),
                     )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_xs().child(t("颜色")))
+                            .child(color_picker.clone()),
+                    )
                     .child(field(t("名称"), &name))
                     .child(field(t("主机"), &host))
                     .child(field(t("端口"), &port))
@@ -711,6 +856,8 @@ mod tests {
 
     fn form_values(name: &str, port: &str) -> FormValues {
         FormValues {
+            agent_id: None,
+            color: None,
             name: name.into(),
             host: "127.0.0.1".into(),
             port: port.into(),

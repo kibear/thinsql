@@ -66,7 +66,7 @@ pub fn table_order_clause(kind: DriverKind, column: &str, ascending: bool) -> St
 /// 不需要把用户手写的语句包成子查询。
 ///
 /// `filter` 是不含 `WHERE` 关键字的 SQL 片段（空或空白视为无筛选），
-/// 由调用方原样嵌入——与 DBeaver 滤镜框同级，不做 AST 校验。
+/// 由调用方原样嵌入——与别的客户端滤镜框同级，不做 AST 校验。
 /// `order` 是不含 `ORDER BY` 的排序片段（通常来自 [`table_order_clause`]）。
 pub fn table_preview_sql(
     kind: DriverKind,
@@ -153,6 +153,9 @@ pub struct ConnectionConfig {
     /// 默认只读，避免误改数据（编辑功能需要显式关闭）
     #[serde(default)]
     pub read_only: bool,
+    /// 非空表示使用已安装 Agent；此时 `kind` 仅作展示/兼容回退。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 impl ConnectionConfig {
@@ -177,6 +180,7 @@ impl ConnectionConfig {
             color: None,
             group: None,
             read_only: true,
+            agent_id: None,
         }
     }
 }
@@ -649,6 +653,20 @@ mod tests {
         assert!(cfg.read_only);
         assert_eq!(cfg.port, 3306);
         assert_eq!(cfg.secret_ref.as_deref(), Some("thinsql/c1"));
+        assert!(cfg.agent_id.is_none());
+    }
+
+    #[test]
+    fn connection_config_agent_id_roundtrip_and_legacy_missing() {
+        let legacy = r#"{"id":"c1","name":"n","kind":"my_sql","host":"h","port":3306,"user":"u","ssl":"prefer","ssh_enabled":false,"ssh_port":22,"read_only":true}"#;
+        let cfg: ConnectionConfig = serde_json::from_str(legacy).expect("legacy");
+        assert!(cfg.agent_id.is_none());
+
+        let mut with_agent = ConnectionConfig::new("c2", "a", DriverKind::Postgres);
+        with_agent.agent_id = Some("fake".into());
+        let text = serde_json::to_string(&with_agent).unwrap();
+        let back: ConnectionConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.agent_id.as_deref(), Some("fake"));
     }
 
     #[test]

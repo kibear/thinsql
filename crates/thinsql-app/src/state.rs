@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use thinsql_core::Value;
-use thinsql_core::value::sql_literal;
+use thinsql_core::value::{sql_literal, EscapeStyle};
 use thinsql_core::config::{AppConfig, secret};
 use thinsql_core::edit::{build_sqls, build_structure_sql};
 use thinsql_core::export;
@@ -26,6 +26,8 @@ use thinsql_core::model::{
 };
 use thinsql_core::favorites::Favorites;
 use thinsql_core::saved_queries::{SavedQueries, SavedQuery, new_saved_query_id};
+use thinsql_core::snippets::{new_snippet_id, Snippet, Snippets};
+use thinsql_core::workspace_state::{PersistedTab, WorkspaceState};
 use thinsql_core::provider::Registry;
 use thinsql_core::session::{Command, Event, RequestId, Session};
 use thinsql_core::sql::{editable_relation, split_statements};
@@ -36,7 +38,7 @@ use crate::i18n::{t, tr};
 const MAX_STATEMENTS_PER_RUN: usize = 200;
 
 /// 超过该大小的 SQL 文件不打开到编辑器，改为后台流式导入。
-/// 对齐 DataGrip / MySQL Workbench 的约 20MB 编辑器上限。
+/// 对齐别的客户端常见的约 20MB 编辑器上限。
 pub const SQL_OPEN_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 /// 视图状态变化事件。面板订阅它来重建自己的展示数据，
@@ -94,6 +96,47 @@ impl ConnStatus {
     }
 }
 
+/// 表列名缓存：补全用，单连接最多保留 [`ColumnCache::MAX_TABLES`] 张表（LRU）。
+#[derive(Debug, Default, Clone)]
+pub struct ColumnCache {
+    map: HashMap<(Option<String>, String), Vec<String>>,
+    order: VecDeque<(Option<String>, String)>,
+}
+
+impl ColumnCache {
+    pub const MAX_TABLES: usize = 256;
+
+    pub fn put(&mut self, schema: Option<String>, table: String, cols: Vec<String>) {
+        let key = (schema, table);
+        if self.map.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        }
+        self.map.insert(key.clone(), cols);
+        self.order.push_back(key);
+        while self.order.len() > Self::MAX_TABLES {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+    }
+
+    pub fn get(&self, schema: Option<&str>, table: &str) -> Option<&[String]> {
+        let key = (schema.map(str::to_string), table.to_string());
+        self.map.get(&key).map(|v| v.as_slice())
+    }
+
+    pub fn invalidate_table(&mut self, schema: Option<&str>, table: &str) {
+        let key = (schema.map(str::to_string), table.to_string());
+        self.map.remove(&key);
+        self.order.retain(|k| k != &key);
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
 pub struct ConnEntry {
     pub cfg: ConnectionConfig,
     pub session: Option<Session>,
@@ -106,6 +149,10 @@ pub struct ConnEntry {
     pub in_transaction: bool,
     /// 已发出但尚未返回的查询：request_id → 归属标签与执行方式
     pub in_flight: HashMap<RequestId, InFlight>,
+    /// 表列名缓存（SQL 补全）
+    pub column_cache: ColumnCache,
+    /// 断线自动重连已尝试过一次（成功后清零）
+    pub reconnect_attempted: bool,
 }
 
 impl ConnEntry {
@@ -119,6 +166,8 @@ impl ConnEntry {
             schema_loaded: false,
             in_transaction: false,
             in_flight: HashMap::new(),
+            column_cache: ColumnCache::default(),
+            reconnect_attempted: false,
         }
     }
 
@@ -333,6 +382,8 @@ pub struct QueryTab {
     pub current_pk: Vec<String>,
     /// 表数据筛选片段（不含 WHERE）；空表示不筛
     pub data_filter: String,
+    /// 结果区内客户端查找（不改 SQL）；空表示不过滤显示
+    pub result_search: String,
     /// 表数据排序：列名 + 是否升序；None 表示不排序
     pub data_order: Option<(String, bool)>,
     pub statements: Vec<StatementLog>,
@@ -376,6 +427,7 @@ impl QueryTab {
             pending_changes: Vec::new(),
             current_pk: Vec::new(),
             data_filter: String::new(),
+            result_search: String::new(),
             data_order: None,
             statements: Vec::new(),
             summary_mode: false,
@@ -383,6 +435,25 @@ impl QueryTab {
             query_in_flight: false,
             waiting_connect: false,
         }
+    }
+
+    /// 生成列等于 / 包含 的 WHERE 片段（不含 WHERE 关键字）。
+    pub fn table_filter_equals(quote: char, escape: EscapeStyle, column: &str, value: &str) -> String {
+        let qcol = format!(
+            "{quote}{}{quote}",
+            column.replace(quote, &format!("{quote}{quote}"))
+        );
+        let lit = Value::Text(value.to_string());
+        format!("{qcol} = {}", sql_literal(&lit, escape))
+    }
+
+    pub fn table_filter_contains(quote: char, escape: EscapeStyle, column: &str, value: &str) -> String {
+        let qcol = format!(
+            "{quote}{}{quote}",
+            column.replace(quote, &format!("{quote}{quote}"))
+        );
+        let lit = Value::Text(format!("%{value}%"));
+        format!("{qcol} LIKE {}", sql_literal(&lit, escape))
     }
 
     pub fn is_running(&self) -> bool {
@@ -512,6 +583,7 @@ pub struct AppState {
     pub status: String,
     pub history: History,
     pub saved_queries: SavedQueries,
+    pub snippets: Snippets,
     pub favorites: Favorites,
     pub tabs: Vec<QueryTab>,
     pub active_tab: Option<TabId>,
@@ -531,6 +603,8 @@ pub struct AppState {
     next_tab_id: TabId,
     next_query_no: u32,
     next_insert_draft_id: u64,
+    /// 侧栏插入片段后由 Workspace 写入活动编辑器（初始 SQL 不足以及时刷新 UI）。
+    pub pending_editor_sql: Option<(TabId, String)>,
 }
 
 /// 按 schema 整体替换表列表：空列表也算已加载，重复响应不会累加。
@@ -609,6 +683,7 @@ impl AppState {
         let mut saved_outcome = SavedQueries::load_with_warning();
         let saved_warning = saved_outcome.warning.take();
         let saved_queries = saved_outcome.value;
+        let snippets = Snippets::load();
 
         let mut fav_outcome = Favorites::load_with_warning();
         let fav_warning = fav_outcome.warning.take();
@@ -656,6 +731,7 @@ impl AppState {
             status,
             history,
             saved_queries,
+            snippets,
             favorites,
             tabs: Vec::new(),
             active_tab: None,
@@ -670,6 +746,7 @@ impl AppState {
             next_tab_id: 1,
             next_query_no: 1,
             next_insert_draft_id: 1,
+            pending_editor_sql: None,
         };
 
         // 无桌面会话时的自动化入口：启动即连接所有已配置连接
@@ -680,7 +757,124 @@ impl AppState {
             }
         }
 
+        state.restore_workspace();
         state
+    }
+
+    pub fn persist_workspace(&self) {
+        let tabs: Vec<PersistedTab> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                if let Some(table) = &tab.table {
+                    let conn_id = tab.conn_id.clone()?;
+                    return Some(PersistedTab::Table {
+                        conn_id,
+                        table: table.clone(),
+                        title: tab.title.clone(),
+                    });
+                }
+                Some(PersistedTab::Query {
+                    conn_id: tab.conn_id.clone(),
+                    schema: tab.schema.clone(),
+                    title: tab.title.clone(),
+                    sql: WorkspaceState::truncate_sql(&tab.initial_sql),
+                })
+            })
+            .collect();
+        let active_index = self.active_tab.and_then(|id| {
+            self.tabs.iter().position(|t| t.id == id)
+        });
+        WorkspaceState {
+            tabs,
+            active_index,
+        }
+        .save_async();
+    }
+
+    fn restore_workspace(&mut self) {
+        let ws = WorkspaceState::load();
+        if ws.tabs.is_empty() {
+            return;
+        }
+        let mut restored_ids = Vec::new();
+        for tab in ws.tabs {
+            match tab {
+                PersistedTab::Query {
+                    conn_id,
+                    schema,
+                    title,
+                    sql,
+                } => {
+                    let id = self.new_query_tab_on_titled(
+                        conn_id,
+                        schema,
+                        sql,
+                        Some(title),
+                    );
+                    restored_ids.push(id);
+                }
+                PersistedTab::Table {
+                    conn_id,
+                    table,
+                    title: _,
+                } => {
+                    let connected = self
+                        .entry(&conn_id)
+                        .is_some_and(|e| matches!(e.status, ConnStatus::Connected));
+                    let id = self.open_table_tab(&conn_id, table);
+                    // open_table_tab 在已连接时会发预览；未连接则 waiting_connect
+                    let _ = connected;
+                    restored_ids.push(id);
+                }
+            }
+        }
+        if let Some(ix) = ws.active_index {
+            if let Some(id) = restored_ids.get(ix).copied() {
+                self.active_tab = Some(id);
+            }
+        }
+    }
+
+    pub fn upsert_snippet(&mut self, name: String, sql: String) {
+        let id = new_snippet_id();
+        self.snippets.upsert(Snippet {
+            id,
+            name,
+            sql,
+            updated_at_ms: now_ms(),
+        });
+        self.snippets.save_async();
+        self.status = t("片段已保存").into();
+    }
+
+    pub fn remove_snippet(&mut self, id: &str) {
+        if self.snippets.remove(id) {
+            self.snippets.save_async();
+            self.status = t("片段已删除").into();
+        }
+    }
+
+    pub fn insert_snippet_into_tab(&mut self, tab_id: TabId, snippet_id: &str) {
+        let Some(snippet_sql) = self.snippets.find(snippet_id).map(|s| s.sql.clone()) else {
+            return;
+        };
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return;
+        };
+        let next = if tab.initial_sql.is_empty() {
+            snippet_sql
+        } else {
+            format!("{}\n{snippet_sql}", tab.initial_sql)
+        };
+        tab.initial_sql = next.clone();
+        self.pending_editor_sql = Some((tab_id, next));
+        self.status = t("已插入片段").into();
+    }
+
+    /// Workspace 取走待写入编辑器的 SQL（一次性）。
+    pub fn take_pending_editor_sql(&mut self) -> Option<(TabId, String)> {
+        self.pending_editor_sql.take()
     }
 
     pub fn entry(&self, id: &str) -> Option<&ConnEntry> {
@@ -699,7 +893,7 @@ impl AppState {
         self.tabs.iter().find(|t| t.id == id)
     }
 
-    fn tab_mut(&mut self, id: TabId) -> Option<&mut QueryTab> {
+    pub fn tab_mut(&mut self, id: TabId) -> Option<&mut QueryTab> {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
@@ -771,6 +965,7 @@ impl AppState {
         {
             let _ = session.send(Command::SetSchema { schema });
         }
+        self.persist_workspace();
         id
     }
 
@@ -1710,6 +1905,7 @@ impl AppState {
                 .or_else(|| ix.checked_sub(1).and_then(|prev| self.tabs.get(prev)))
                 .map(|t| t.id);
         }
+        self.persist_workspace();
     }
 
     /// 切换标签绑定的连接。旧结果与新上下文不匹配，必须清空。
@@ -1804,17 +2000,43 @@ impl AppState {
             return;
         }
         let cfg = entry.cfg.clone();
+        if let Some(agent_id) = cfg.agent_id.as_deref()
+            && thinsql_core::is_pending_restart(agent_id)
+        {
+            let msg = t("该驱动已更新，请重连或重启应用后再连接").to_string();
+            self.set_status(id, ConnStatus::Failed(msg.clone()));
+            self.status = msg;
+            return;
+        }
         // 优先系统钥匙串；取不到时退回环境变量，便于无桌面会话/自动化场景
         let password = secret::load(&cfg).or_else(|| std::env::var("THINSQL_PASSWORD").ok());
         let ssh_password = secret::load_ssh(&cfg);
 
-        let provider = match Registry::create(cfg.kind) {
-            Ok(p) => p,
-            Err(err) => {
-                self.set_status(id, ConnStatus::Failed(err.message.clone()));
-                self.status = err.message;
-                return;
-            }
+        let provider = match cfg.agent_id.as_deref() {
+            Some(agent_id) => match Registry::create_agent(agent_id) {
+                Ok(p) => p,
+                Err(err) => {
+                    let msg = if err.message.contains("找不到")
+                        || err.message.to_ascii_lowercase().contains("not found")
+                        || err.kind == thinsql_core::ErrorKind::Config
+                    {
+                        tr("驱动已卸载或不存在：{id}", &[("id", agent_id)])
+                    } else {
+                        err.message.clone()
+                    };
+                    self.set_status(id, ConnStatus::Failed(msg.clone()));
+                    self.status = msg;
+                    return;
+                }
+            },
+            None => match Registry::create(cfg.kind) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.set_status(id, ConnStatus::Failed(err.message.clone()));
+                    self.status = err.message;
+                    return;
+                }
+            },
         };
 
         let session = match Session::spawn(provider, format!("db-{}", cfg.id)) {
@@ -1842,6 +2064,26 @@ impl AppState {
         self.status = tr("正在连接 {name}…", &[("name", &cfg.name)]);
     }
 
+    /// 连接类失败后至多自动重连一次；手动 disconnect 会清零计数。
+    pub fn try_auto_reconnect(&mut self, id: &str) {
+        let should = self.entry(id).is_some_and(|e| {
+            !e.reconnect_attempted && matches!(e.status, ConnStatus::Failed(_))
+        });
+        if !should {
+            return;
+        }
+        let name = self
+            .entry(id)
+            .map(|e| e.cfg.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        if let Some(entry) = self.entry_mut(id) {
+            entry.reconnect_attempted = true;
+            entry.session = None;
+        }
+        self.status = tr("正在重连 {name}…", &[("name", &name)]).into();
+        self.connect(id);
+    }
+
     pub fn disconnect(&mut self, id: &str) {
         if let Some(entry) = self.entry_mut(id) {
             let session = entry.session.take();
@@ -1850,6 +2092,8 @@ impl AppState {
             entry.objects.clear();
             entry.schema_loaded = false;
             entry.in_flight.clear();
+            entry.column_cache.clear();
+            entry.reconnect_attempted = false;
             if let Some(session) = session
                 && let Err(err) = session.send(Command::Disconnect)
             {
@@ -1914,6 +2158,7 @@ impl AppState {
         if let Some(entry) = self.entry_mut(id) {
             entry.schema_loaded = false;
             entry.objects.clear();
+            entry.column_cache.clear();
             if let Some(session) = &entry.session {
                 if let Err(err) = session.send(Command::ListSchemas) {
                     tracing::debug!(error = %err.message, "发送 schema 查询失败");
@@ -2159,6 +2404,36 @@ impl AppState {
             tab.last_query = Some(req.clone());
         }
         tracing::info!(sql = %req.sql.chars().take(200).collect::<String>(), tab = tab_id, "开始执行查询");
+    }
+
+    /// 补全缺列缓存时异步拉取；结果经 `Event::Columns` 写入缓存。
+    pub fn prefetch_table_columns(&mut self, conn_id: &str, tab_id: TabId, table: TableRef) {
+        let schema = table.schema.clone();
+        let name = table.name.clone();
+        if self
+            .entry(conn_id)
+            .is_some_and(|e| e.column_cache.get(schema.as_deref(), &name).is_some())
+        {
+            return;
+        }
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let Some(entry) = self.entry_mut(conn_id) else {
+            return;
+        };
+        let Some(session) = entry.session.as_ref() else {
+            return;
+        };
+        if session
+            .send(Command::ListColumns {
+                request_id,
+                table,
+            })
+            .is_ok()
+        {
+            self.column_requests
+                .insert(request_id, (conn_id.to_string(), tab_id));
+        }
     }
 
     /// 开始编辑某个单元格。所有前置条件在这里一次性判掉，
@@ -3177,6 +3452,7 @@ impl AppState {
                 let (id, name) = {
                     let conn = &mut self.conns[ix];
                     conn.status = ConnStatus::Connected;
+                    conn.reconnect_attempted = false;
                     (conn.cfg.id.clone(), conn.cfg.name.clone())
                 };
                 self.status = tr("已连接 {name}", &[("name", &name)]);
@@ -3463,33 +3739,54 @@ impl AppState {
                 ddl,
                 warnings,
             } => {
-                if let Some((_, tab_id)) = self.structure_loads.remove(&request_id)
-                    && let Some(tab) = self.tab_mut(tab_id)
-                {
-                    tab.structure_specs = columns.iter().map(column_spec_from_meta).collect();
-                    tab.structure_original_names = columns
-                        .iter()
-                        .map(|c| Some(c.name.clone()))
-                        .collect();
-                    tab.structure_columns = columns;
-                    tab.structure_indexes = indexes;
-                    tab.structure_fks = foreign_keys;
-                    tab.structure_ddl = ddl.unwrap_or_else(|message| format!("// {message}"));
-                    tab.structure_changes = StructureChange::default();
-                    tab.structure_loading = false;
-                    tab.structure_rev += 1;
-                    tab.status = if warnings.is_empty() {
-                        t("表结构已加载").into()
-                    } else {
-                        tr(
-                            "表结构已加载，但部分信息读取失败：{message}",
-                            &[("message", &warnings.join("；"))],
-                        )
-                    };
+                if let Some((conn_id, tab_id)) = self.structure_loads.remove(&request_id) {
+                    let cache_key = self.tab(tab_id).and_then(|tab| {
+                        tab.table.as_ref().map(|t| {
+                            (
+                                t.schema.clone(),
+                                t.name.clone(),
+                                columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                            )
+                        })
+                    });
+                    if let Some((schema, name, names)) = cache_key
+                        && let Some(entry) = self.entry_mut(&conn_id)
+                    {
+                        entry.column_cache.put(schema, name, names);
+                    }
+                    if let Some(tab) = self.tab_mut(tab_id) {
+                        tab.structure_specs = columns.iter().map(column_spec_from_meta).collect();
+                        tab.structure_original_names = columns
+                            .iter()
+                            .map(|c| Some(c.name.clone()))
+                            .collect();
+                        tab.structure_columns = columns;
+                        tab.structure_indexes = indexes;
+                        tab.structure_fks = foreign_keys;
+                        tab.structure_ddl = ddl.unwrap_or_else(|message| format!("// {message}"));
+                        tab.structure_changes = StructureChange::default();
+                        tab.structure_loading = false;
+                        tab.structure_rev += 1;
+                        tab.status = if warnings.is_empty() {
+                            t("表结构已加载").into()
+                        } else {
+                            tr(
+                                "表结构已加载，但部分信息读取失败：{message}",
+                                &[("message", &warnings.join("；"))],
+                            )
+                        };
+                    }
                 }
             }
             Event::StructureApplied { request_id } => {
-                if let Some((_, tab_id)) = self.structure_applies.remove(&request_id) {
+                if let Some((conn_id, tab_id)) = self.structure_applies.remove(&request_id) {
+                    if let Some(table) = self.tab(tab_id).and_then(|t| t.table.clone())
+                        && let Some(entry) = self.entry_mut(&conn_id)
+                    {
+                        entry
+                            .column_cache
+                            .invalidate_table(table.schema.as_deref(), &table.name);
+                    }
                     self.set_tab_status(tab_id, t("结构已应用").into());
                     self.load_structure(tab_id);
                 }
@@ -3577,9 +3874,13 @@ impl AppState {
                         }
                         if matches!(
                             error.kind,
-                            thinsql_core::ErrorKind::Auth | thinsql_core::ErrorKind::Network
+                            thinsql_core::ErrorKind::Auth
+                                | thinsql_core::ErrorKind::Network
+                                | thinsql_core::ErrorKind::Protocol
                         ) {
+                            let conn_id = self.conns[ix].cfg.id.clone();
                             self.conns[ix].status = ConnStatus::Failed(error.message.clone());
+                            self.try_auto_reconnect(&conn_id);
                         }
                         return;
                     }
@@ -3645,7 +3946,21 @@ impl AppState {
                 request_id,
                 columns,
             } => {
-                if let Some((_, tab_id)) = self.column_requests.remove(&request_id) {
+                if let Some((conn_id, tab_id)) = self.column_requests.remove(&request_id) {
+                    let cache_key = self.tab(tab_id).and_then(|tab| {
+                        tab.table.as_ref().map(|t| {
+                            (
+                                t.schema.clone(),
+                                t.name.clone(),
+                                columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                            )
+                        })
+                    });
+                    if let Some((schema, name, names)) = cache_key
+                        && let Some(entry) = self.entry_mut(&conn_id)
+                    {
+                        entry.column_cache.put(schema, name, names);
+                    }
                     if let Some(tab) = self.tab_mut(tab_id) {
                         tab.current_pk = columns
                             .iter()
@@ -3673,8 +3988,8 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, ConnEntry, ConnStatus, EditTarget, InFlight, QueryTab, SQL_OPEN_MAX_BYTES,
-        StatementLog, StatementStatus, TabId, pending_cell_value, store_objects,
+        AppState, ColumnCache, ConnEntry, ConnStatus, EditTarget, InFlight, QueryTab,
+        SQL_OPEN_MAX_BYTES, StatementLog, StatementStatus, TabId, pending_cell_value, store_objects,
         store_tables_as_objects, table_tab_title,
     };
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -3692,6 +4007,7 @@ mod tests {
     use thinsql_core::favorites::Favorites;
     use thinsql_core::saved_queries::SavedQueries;
     use thinsql_core::session::Event;
+    use thinsql_core::snippets::Snippets;
 
     fn conn(id: &str) -> ConnEntry {
         ConnEntry {
@@ -3703,7 +4019,84 @@ mod tests {
             schema_loaded: false,
             in_transaction: false,
             in_flight: HashMap::new(),
+            column_cache: ColumnCache::default(),
+            reconnect_attempted: false,
         }
+    }
+
+    #[test]
+    fn column_cache_put_get_invalidate_and_clear() {
+        let mut cache = ColumnCache::default();
+        cache.put(Some("s".into()), "t".into(), vec!["id".into(), "name".into()]);
+        assert_eq!(
+            cache.get(Some("s"), "t"),
+            Some(["id".to_string(), "name".to_string()].as_slice())
+        );
+        cache.invalidate_table(Some("s"), "t");
+        assert!(cache.get(Some("s"), "t").is_none());
+        cache.put(None, "alone".into(), vec!["x".into()]);
+        cache.clear();
+        assert!(cache.get(None, "alone").is_none());
+    }
+
+    #[test]
+    fn column_cache_evicts_oldest_over_max() {
+        let mut cache = ColumnCache::default();
+        for i in 0..(ColumnCache::MAX_TABLES + 2) {
+            cache.put(None, format!("t{i}"), vec!["c".into()]);
+        }
+        assert!(cache.get(None, "t0").is_none());
+        assert!(cache.get(None, "t1").is_none());
+        assert!(cache
+            .get(None, &format!("t{}", ColumnCache::MAX_TABLES + 1))
+            .is_some());
+    }
+
+    #[test]
+    fn disconnect_clears_column_cache() {
+        let mut state = test_state(vec![conn("c1")]);
+        state
+            .entry_mut("c1")
+            .unwrap()
+            .column_cache
+            .put(Some("db".into()), "users".into(), vec!["id".into()]);
+        state.disconnect("c1");
+        assert!(
+            state
+                .entry("c1")
+                .unwrap()
+                .column_cache
+                .get(Some("db"), "users")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn auto_reconnect_runs_at_most_once() {
+        let mut state = test_state(vec![conn("c1")]);
+        state.entry_mut("c1").unwrap().status = ConnStatus::Failed("gone".into());
+        state.try_auto_reconnect("c1");
+        assert!(state.entry("c1").unwrap().reconnect_attempted);
+        // 第二次不会再清 session / 改状态到 Connecting（create 失败也算尝试过）
+        let attempted = state.entry("c1").unwrap().reconnect_attempted;
+        state.entry_mut("c1").unwrap().status = ConnStatus::Failed("gone again".into());
+        state.try_auto_reconnect("c1");
+        assert!(attempted);
+        assert!(state.entry("c1").unwrap().reconnect_attempted);
+        state.disconnect("c1");
+        assert!(!state.entry("c1").unwrap().reconnect_attempted);
+    }
+
+    #[test]
+    fn table_filter_helpers_quote_identifiers() {
+        use thinsql_core::EscapeStyle;
+        assert_eq!(
+            QueryTab::table_filter_equals('`', EscapeStyle::Backslash, "id", "1"),
+            "`id` = '1'"
+        );
+        let contains = QueryTab::table_filter_contains('"', EscapeStyle::Standard, "name", "ab");
+        assert!(contains.starts_with("\"name\" LIKE "));
+        assert!(contains.contains("ab"));
     }
 
     fn test_state(conns: Vec<ConnEntry>) -> AppState {
@@ -3715,6 +4108,7 @@ mod tests {
             status: String::new(),
             history: History::default(),
             saved_queries: SavedQueries::default(),
+            snippets: Snippets::default(),
             favorites: Favorites::default(),
             tabs: Vec::new(),
             active_tab: None,
@@ -3729,6 +4123,7 @@ mod tests {
             next_tab_id: 1,
             next_query_no: 1,
             next_insert_draft_id: 1,
+            pending_editor_sql: None,
         }
     }
 

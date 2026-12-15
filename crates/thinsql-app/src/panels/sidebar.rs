@@ -30,6 +30,7 @@ use crate::ui_icons::{driver_brand_icon, named_icon, object_kind_icon, schema_ic
 enum SidebarMode {
     Schema,
     Saved,
+    Snippets,
     History,
 }
 
@@ -181,7 +182,14 @@ impl SidebarPanel {
 
             let type_icon = match &node {
                 Some(NodeRef::Conn(_)) => conn_entry
-                    .map(|e| driver_brand_icon(e.cfg.kind).into_any_element())
+                    .map(|e| {
+                        if e.cfg.agent_id.is_some() {
+                            // Agent 不用内置库品牌标，避免误显示成 PostgreSQL 等
+                            named_icon(gpui_kit::assets::IconName::Code).into_any_element()
+                        } else {
+                            driver_brand_icon(e.cfg.kind).into_any_element()
+                        }
+                    })
                     .unwrap_or_else(|| div().w(px(14.)).into_any_element()),
                 Some(NodeRef::Schema { .. }) => {
                     named_icon(schema_icon()).into_any_element()
@@ -191,6 +199,21 @@ impl SidebarPanel {
                 }
                 None => div().w(px(14.)).into_any_element(),
             };
+
+            let conn_color_dot = conn_entry.and_then(|e| e.cfg.color.as_deref()).and_then(
+                |hex| {
+                    let s = hex.trim().trim_start_matches('#');
+                    u32::from_str_radix(s, 16).ok().map(|v| {
+                        div()
+                            .w_2()
+                            .h_2()
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(v))
+                            .into_any_element()
+                    })
+                },
+            );
 
             let mut row = div()
                 .h_flex()
@@ -207,6 +230,9 @@ impl SidebarPanel {
                         .justify_center()
                         .child(type_icon),
                 );
+            if let Some(dot) = conn_color_dot {
+                row = row.child(dot);
+            }
             if favorited {
                 row = row.child(
                     Icon::new(IconName::Star)
@@ -498,6 +524,91 @@ impl SidebarPanel {
                     .child(list),
             )
     }
+
+    fn render_snippets(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let query = self.search.read(cx).value().to_ascii_lowercase();
+        let entries: Vec<_> = self
+            .state
+            .read(cx)
+            .snippets
+            .entries
+            .iter()
+            .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect();
+
+        let mut list = div().id("snippet-list").v_flex().gap_0p5().px_2().py_1();
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(t("还没有 SQL 片段")),
+            );
+        }
+        for (ix, entry) in entries.into_iter().enumerate() {
+            let id = entry.id.clone();
+            let name = entry.name.clone();
+            let menu_state = self.state.clone();
+            let menu_id = id.clone();
+            list = list.child(
+                div()
+                    .id(("snippet-entry", ix))
+                    .v_flex()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .hover(|style| style.bg(theme.muted))
+                    .child(div().text_sm().child(name))
+                    .on_click({
+                        let state = self.state.clone();
+                        let id = id.clone();
+                        move |_, _, app| {
+                            state.update(app, |s, cx| {
+                                if let Some(tab) = s.active_tab {
+                                    s.insert_snippet_into_tab(tab, &id);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .context_menu(move |menu, _, _| {
+                        let delete_state = menu_state.clone();
+                        let delete_id = menu_id.clone();
+                        menu.item(PopupMenuItem::new(t("删除")).on_click(move |_, _, app| {
+                            delete_state.update(app, |s, cx| {
+                                s.remove_snippet(&delete_id);
+                                cx.notify();
+                            });
+                        }))
+                    }),
+            );
+        }
+        div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(t("点击插入到当前查询标签")),
+            )
+            .child(
+                div()
+                    .id("snippet-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+    }
 }
 
 impl Render for SidebarPanel {
@@ -528,6 +639,17 @@ impl Render for SidebarPanel {
                     })),
             )
             .child(
+                Button::new("mode-snippets")
+                    .ghost()
+                    .selected(self.mode == SidebarMode::Snippets)
+                    .icon(named_icon(gpui_kit::assets::IconName::Code))
+                    .label(t("片段"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mode = SidebarMode::Snippets;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("mode-history")
                     .ghost()
                     .selected(self.mode == SidebarMode::History)
@@ -546,6 +668,7 @@ impl Render for SidebarPanel {
                 .child(self.render_tree(cx))
                 .into_any_element(),
             SidebarMode::Saved => self.render_saved(cx).into_any_element(),
+            SidebarMode::Snippets => self.render_snippets(cx).into_any_element(),
             SidebarMode::History => self.render_history(cx).into_any_element(),
         };
         let (background, foreground, border) = {

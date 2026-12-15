@@ -17,10 +17,12 @@ pub mod model;
 pub mod provider;
 pub mod saved_queries;
 pub mod session;
+pub mod snippets;
 pub mod sql;
 pub mod sql_format;
 pub mod ssh_tunnel;
 pub mod value;
+pub mod workspace_state;
 
 pub use crypto_provider::ensure_rustls_crypto_provider;
 pub use drivers::catalog::{
@@ -29,10 +31,10 @@ pub use drivers::catalog::{
     BUILTIN_MYSQL_VERSION, BUILTIN_ORACLE_VERSION, BUILTIN_POSTGRES_VERSION,
 };
 pub use drivers::{
-    common_charsets, common_collations, common_column_types, create_table_template,
-    default_column_type, default_length_for_type, drop_table_sql, navigator_object_kinds,
-    object_definition_query, truncate_table_sql, type_allows_auto_increment, type_uses_charset,
-    type_uses_length,
+    common_charsets, common_collations, common_column_types, common_sql_functions,
+    common_sql_functions_generic, create_table_template, default_column_type,
+    default_length_for_type, drop_table_sql, navigator_object_kinds, object_definition_query,
+    truncate_table_sql, type_allows_auto_increment, type_uses_charset, type_uses_length,
 };
 pub use drivers::agent::{
     install_from_dir, install_from_zip, uninstall, AgentManifest, AgentProvider,

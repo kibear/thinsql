@@ -207,6 +207,35 @@ pub fn common_column_types(kind: DriverKind) -> &'static [&'static str] {
     }
 }
 
+/// SQL 补全用的常用函数名（方言静态表；Agent 连接请用 [`common_sql_functions_generic`]）。
+pub fn common_sql_functions(kind: DriverKind) -> &'static [&'static str] {
+    match kind {
+        DriverKind::MySql => &[
+            "COUNT", "SUM", "AVG", "MIN", "MAX", "NOW", "CURDATE", "IFNULL", "COALESCE",
+            "CONCAT", "LENGTH", "SUBSTRING", "TRIM", "UPPER", "LOWER", "DATE_FORMAT",
+            "CAST", "CONVERT", "IF", "NULLIF", "ROUND", "ABS",
+        ],
+        DriverKind::Postgres => &[
+            "COUNT", "SUM", "AVG", "MIN", "MAX", "NOW", "CURRENT_DATE", "COALESCE",
+            "CONCAT", "LENGTH", "SUBSTRING", "TRIM", "UPPER", "LOWER", "TO_CHAR",
+            "CAST", "NULLIF", "ROUND", "ABS", "ARRAY_AGG", "STRING_AGG",
+        ],
+        DriverKind::Oracle => &[
+            "COUNT", "SUM", "AVG", "MIN", "MAX", "SYSDATE", "NVL", "COALESCE",
+            "CONCAT", "LENGTH", "SUBSTR", "TRIM", "UPPER", "LOWER", "TO_CHAR",
+            "CAST", "NULLIF", "ROUND", "ABS", "NVL2",
+        ],
+    }
+}
+
+/// Agent / 未知方言补全用的通用函数子集。
+pub fn common_sql_functions_generic() -> &'static [&'static str] {
+    &[
+        "COUNT", "SUM", "AVG", "MIN", "MAX", "COALESCE", "NULLIF", "CAST", "UPPER", "LOWER",
+        "TRIM", "LENGTH", "SUBSTRING", "ROUND", "ABS",
+    ]
+}
+
 /// 新建列时的默认数据类型。
 pub fn default_column_type(kind: DriverKind) -> &'static str {
     match kind {

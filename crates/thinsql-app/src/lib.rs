@@ -7,6 +7,7 @@ pub mod actions;
 pub mod app_assets;
 pub mod i18n;
 pub mod panels;
+pub mod sql_context;
 pub mod ui_icons;
 pub mod perf;
 #[cfg(target_os = "linux")]

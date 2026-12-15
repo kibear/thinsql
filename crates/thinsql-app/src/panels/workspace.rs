@@ -30,7 +30,9 @@ use crate::i18n::{t, tr};
 use crate::ui_icons::{named_icon, schema_icon};
 use crate::panels::editor::{create_editor, create_sql_viewer, full_sql, set_editor_sql, sql_to_run};
 use crate::panels::results::ResultsView;
-use crate::panels::save_query_dialog::open_save_query_dialog;
+use crate::panels::save_query_dialog::{
+    open_insert_snippet_dialog, open_save_query_dialog, open_save_snippet_dialog,
+};
 use crate::panels::structure::StructureView;
 use crate::state::{
     AppState, ConnStatus, EditorLayout, ObjectPane, SQL_OPEN_MAX_BYTES, TabId,
@@ -86,6 +88,16 @@ impl WorkspacePanel {
             this.focus_tab(active, window, cx);
         }
         this
+    }
+
+    fn apply_pending_editor_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab_id, sql)) = self.state.update(cx, |s, _| s.take_pending_editor_sql()) else {
+            return;
+        };
+        let Some(editor) = self.views.get(&tab_id).and_then(|v| v.editor.clone()) else {
+            return;
+        };
+        set_editor_sql(&editor, &sql, window, cx);
     }
 
     fn ensure_view(&mut self, id: TabId, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1404,6 +1416,30 @@ impl WorkspacePanel {
                     })),
             )
             .child(
+                Button::new(("save-snippet", id))
+                    .ghost()
+                    .icon(named_icon(gpui_kit::assets::IconName::Code))
+                    .tooltip(t("保存为片段"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let sql = this
+                            .views
+                            .get(&id)
+                            .and_then(|v| v.editor.as_ref())
+                            .map(|e| full_sql(e, cx))
+                            .unwrap_or_default();
+                        open_save_snippet_dialog(this.state.clone(), sql, window, cx);
+                    })),
+            )
+            .child(
+                Button::new(("insert-snippet", id))
+                    .ghost()
+                    .icon(named_icon(gpui_kit::assets::IconName::ListFilter))
+                    .tooltip(t("插入片段"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        open_insert_snippet_dialog(this.state.clone(), id, window, cx);
+                    })),
+            )
+            .child(
                 Button::new(("export-sql-file", id))
                     .ghost()
                     .icon(named_icon(gpui_kit::assets::IconName::Download))
@@ -1558,6 +1594,7 @@ impl WorkspacePanel {
 
 impl Render for WorkspacePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_pending_editor_sql(window, cx);
         let strip = self.render_tab_strip(cx).into_any_element();
         let active = self.state.read(cx).active_tab_id();
         let accept_sql_drop = active

@@ -509,6 +509,39 @@ static EN: &[(&str, &str)] = &[
     ("没有待提交的结构改动", "No pending structure changes"),
     ("结构 · {name}", "Structure · {name}"),
     ("结构已应用", "Structure applied"),
+    // P0: 片段 / 结果过滤 / Agent / 重连 / 颜色
+    ("片段", "Snippets"),
+    ("还没有 SQL 片段", "No SQL snippets yet"),
+    ("点击插入到当前查询标签", "Click to insert into the active query tab"),
+    ("片段已保存", "Snippet saved"),
+    ("片段已删除", "Snippet deleted"),
+    ("已插入片段", "Snippet inserted"),
+    ("保存为片段", "Save as Snippet"),
+    ("片段名称", "Snippet name"),
+    ("未命名片段", "Untitled snippet"),
+    ("片段名称不能为空", "Snippet name cannot be empty"),
+    ("插入片段", "Insert Snippet"),
+    ("选择要插入的片段", "Choose a snippet to insert"),
+    ("筛选等于", "Filter equals"),
+    ("筛选包含", "Filter contains"),
+    ("结果内查找", "Find in results"),
+    ("颜色", "Color"),
+    ("无", "None"),
+    ("正在重连 {name}…", "Reconnecting {name}…"),
+    ("驱动已卸载或不存在：{id}", "Driver uninstalled or missing: {id}"),
+    (
+        "该驱动已更新，请重连或重启应用后再测试",
+        "This driver was updated; reconnect or restart the app before testing",
+    ),
+    (
+        "该驱动已更新，请重连或重启应用后再连接",
+        "This driver was updated; reconnect or restart the app before connecting",
+    ),
+    ("当前连接是只读模式", "Connection is read-only"),
+    (
+        "结构应用失败：{message}（{hint}）",
+        "Failed to apply structure: {message} ({hint})",
+    ),
 ];
 
 /// 启动时调用一次：按配置解析出的语言初始化全局文案语言。
